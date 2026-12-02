@@ -7,6 +7,18 @@
 
 ## Install
 
+### From GitHub Releases
+
+On macOS or x86_64 Linux, run the installer for the latest release:
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/chaosprint/asak/releases/latest/download/asak-installer.sh | sh
+```
+
+On x64 Windows, download `asak-x86_64-pc-windows-msvc.zip` from the [latest release](https://github.com/chaosprint/asak/releases/latest). Extract it and place `asak.exe` in a folder on your `PATH`.
+
+### With Cargo
+
 To build with Cargo on Debian or Ubuntu, install the audio development packages first. The default build includes JACK support.
 
 ```sh
@@ -27,9 +39,9 @@ cargo install --locked --path .
 
 ## Play a file
 
-Run `asak` in the folder you want to browse. At the home menu, press `Enter` on **play**. The search box has focus. Type part of a name to filter the current folder. The browser recognizes WAV, MP3 and Ogg files.
+Open a terminal in the folder containing the audio file you want to play. Run `asak` and press `Enter` on **play**. The search box has focus. Type part of the filename to filter the current folder. The browser recognizes WAV, MP3 and Ogg files.
 
-Press `↓` to move into the results. Use the arrow keys to highlight an entry, then press `Enter` to open it. For a first listen from this checkout, try [assets/melody.wav](assets/melody.wav).
+Press `↓` to move into the results. Use the arrow keys to highlight your file, then press `Enter` to play it.
 
 During playback, the playhead moves across the waveform for the whole file. The channel meters below it show the current levels. Press `Space` to pause or resume. Press `Esc` to stop playback and return to the file list.
 
