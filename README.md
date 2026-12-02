@@ -1,155 +1,64 @@
 # asak
 
-`asak` is a terminal audio tool written in Rust. It gives you a keyboard-driven TUI for browsing audio files, previewing waveforms, recording new `.wav` files, and selecting playback and recording devices.
-
-<img width="912" height="740" alt="image" src="https://github.com/user-attachments/assets/d9e62893-40de-424b-9277-08fea11fa52a" />
-
-
-## What It Does
-
-- Browse and preview `wav`, `mp3`, and `ogg` files
-- Record `.wav` files with a live monitor waveform
-- Show a full-take timeline while recording
-- Display playback waveform, time, and channel meters
-- Choose system input and output devices from the terminal
+`asak` is a keyboard-driven audio tool for the terminal. Open a file to follow its waveform during playback, or record a WAV take from your microphone.
 
 ## Install
 
-You need a Rust toolchain with `cargo` installed.
-
-Install from crates.io:
+To build with Cargo on Debian or Ubuntu, install the audio development packages first. The default build includes JACK support.
 
 ```sh
-cargo install asak
+sudo apt install libasound2-dev libjack-jackd2-dev
 ```
 
-Install from this repository:
+With a Rust toolchain installed, get the published release from crates.io:
 
 ```sh
-cargo install --path .
+cargo install --locked asak
 ```
 
-On Linux, you will usually need audio development packages for `cpal`:
+To use the version in this checkout, run this from the repository root:
 
 ```sh
-sudo apt install libasound2-dev libjack-dev
+cargo install --locked --path .
 ```
 
-If you want JACK support explicitly:
+## Play a file
 
-```sh
-cargo install --path . --features jack
-```
+Run `asak` in the folder you want to browse. At the home menu, press `Enter` on **play**. The search box has focus. Type part of a name to filter the current folder. The browser recognizes WAV, MP3 and Ogg files.
 
-## Start
+Press `↓` to move into the results. Use the arrow keys to highlight an entry, then press `Enter` to open it. For a first listen from this checkout, try [assets/melody.wav](assets/melody.wav).
 
-Run the app:
+During playback, the playhead moves across the waveform for the whole file. The channel meters below it show the current levels. Press `Space` to pause or resume. Press `Esc` to stop playback and return to the file list.
 
-```sh
-asak
-```
+From the list, press `/` to edit the search. Press `Backspace` in the list to go up a folder with the previous filter restored. Press `Esc` in the list to return home. At home, press `q` to quit.
 
-Run it from source:
+## Record a take
 
-```sh
-cargo run
-```
+Choose **record** from the home menu. The filename defaults to a timestamp ending in `.wav`. Edit it if needed. Use the up or down arrow to choose an input device before pressing `Enter` to start.
 
-## Interface
+The monitor shows the last five seconds of recorded audio. Press `Space` to pause, then press it again to resume. Paused time is left out of the take.
 
-When `asak` starts, you choose between three modes:
+Press `Enter` to save. By default, the 32-bit floating-point WAV goes into the directory where you launched `asak`. After saving, the app returns home. Open **play** to find the take in its folder.
 
-- `Play`
-- `Rec`
-- `Settings`
+To discard a take, press `Esc`. Recording pauses while you decide. The default choice is **keep**. Press `Esc` again to return to the take in its previous state. To delete it, select **discard** and press `Enter`.
 
-### Play
+## Choose an audio device
 
-`Play` opens a file browser rooted at the current working directory.
+Open **settings**. Highlight **playback** to change the output device or **recording** to change the input. Press `Enter` to open the device list. Move the highlight to the device you want, then press `Enter` to finish. Press `r` if you need to rescan after plugging in a device.
 
-- Browse folders and supported audio files
-- Open a file to preview it immediately
-- See the full waveform with a left-to-right playhead
-- See playback time, sample rate, channels, and meters
-
-Keys:
-
-- `Up` / `Down`: move through the browser
-- `Enter`: open folder or preview file
-- `Backspace`: go to parent directory
-- `Space`: pause or resume playback
-- `Esc`: stop playback and return to mode selection
-
-### Rec
-
-`Rec` records a `.wav` file into the current working directory.
-
-- Type a file name in the left panel
-- Press `Enter` to start recording
-- Press `Enter` again to stop
-- Watch the live monitor waveform while recording
-- See the full-take timeline update as the recording grows
-
-After saving, `asak` returns to the mode selector and refreshes the `Play` browser so the new file is ready to preview.
-
-Keys before recording starts:
-
-- `Left` / `Right`: move cursor in the filename
-- `Home` / `End`: jump cursor
-- `Backspace` / `Delete`: edit filename
-- `Enter`: start recording
-
-Keys while recording:
-
-- `Enter`: stop recording
-- `Esc`: leave recording mode
-
-### Settings
-
-`Settings` lets you choose playback and recording devices.
-
-- Select `Playback Device` or `Recording Device`
-- Open the device list with `Enter`
-- Move through devices with `Up` / `Down`
-- Confirm and return with `Enter` or `Backspace`
-- Refresh device discovery with `r`
-
-The system default devices are used as the default selection.
-
-## Global Keys
-
-- `Up` / `Down`: move between modes on the mode selector
-- `Enter`: open the selected mode
-- `Esc`: return to the mode selector
-- `q`: quit
+The **about** screen shows the running version.
 
 ## Development
 
-Format the project:
+From the repository root, use `cargo run --locked` to launch the app. To run the same checks as CI:
 
 ```sh
-cargo fmt
+cargo fmt --all -- --check
+cargo clippy --all --all-features
+cargo test --locked
 ```
 
-Run Clippy with warnings denied:
-
-```sh
-cargo clippy --all-targets -- -D warnings
-```
-
-Build a release binary:
-
-```sh
-cargo build --release
-```
-
-The build script also generates shell completions and man pages into `target/completions` and `target/man`.
-
-## Notes
-
-- `asak` uses the current working directory as the initial browser root
-- Recordings are saved into the current working directory by default
-- The app runs in an alternate terminal screen while active
+Build the release binary with `cargo build --release --locked`. The build script writes shell completions to `target/completions` and the man page to `target/man`.
 
 ## Contributing
 
