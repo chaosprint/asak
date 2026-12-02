@@ -119,6 +119,11 @@ mod tests {
         app.rec_file_name = path.display().to_string();
         press(&mut app, KeyCode::Enter);
         if app.recording_session.is_none() {
+            assert!(
+                std::env::var_os("ASAK_REQUIRE_TEST_AUDIO").is_none(),
+                "failed to open the test input: {:?}",
+                app.recording_error
+            );
             eprintln!("no input device; skipping");
             return None;
         }
@@ -141,13 +146,20 @@ mod tests {
         app.recording_session.as_ref().unwrap().recorded_frames
     }
 
+    fn wait_for_frames_after(app: &mut App, previous: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while recorded_frames(app) <= previous {
+            assert!(std::time::Instant::now() < deadline, "no new input frames");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn space_pauses_and_resumes_recording_and_enter_saves() {
         let Some((mut app, path)) = start_test_recording("pause") else {
             return;
         };
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(recorded_frames(&mut app) > 0, "nothing was recorded");
+        wait_for_frames_after(&mut app, 0);
 
         press(&mut app, KeyCode::Char(' '));
         assert!(app.is_recording_paused());
@@ -163,8 +175,7 @@ mod tests {
 
         press(&mut app, KeyCode::Char(' '));
         assert!(!app.is_recording_paused());
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(recorded_frames(&mut app) > paused_at, "did not resume");
+        wait_for_frames_after(&mut app, paused_at);
 
         // q must not quit (and lose the file) while recording.
         assert_eq!(press(&mut app, KeyCode::Char('q')), Flow::Continue);

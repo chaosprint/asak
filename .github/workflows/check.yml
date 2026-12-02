@@ -64,7 +64,7 @@ jobs:
   clippy-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Update apt
         run: sudo apt update
       - name: Install alsa
@@ -77,12 +77,24 @@ jobs:
           components: clippy
       - name: Run clippy
         run: cargo clippy --all --all-features
+      - name: Set up a virtual audio device for the stream tests
+        run: |
+          sudo apt-get install -y pulseaudio pulseaudio-utils libasound2-plugins
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=asak_test
+          pactl set-default-sink asak_test
+          pactl set-default-source asak_test.monitor
+          echo 'pcm.default { type pulse hint.description "Default Audio Device" }' > "$RUNNER_TEMP/asak-alsa.conf"
       - name: Run tests
+        timeout-minutes: 5
+        env:
+          ALSA_CONFIG_PATH: ${{ runner.temp }}/asak-alsa.conf
+          ASAK_REQUIRE_TEST_AUDIO: "1"
         run: cargo test --locked
   rustfmt-check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install stable
         uses: dtolnay/rust-toolchain@stable
         with:

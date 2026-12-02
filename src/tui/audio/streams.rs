@@ -369,15 +369,22 @@ mod tests {
         // Like the app: always ask for the device chosen in Settings by name.
         // (cpal 0.15 only leaked for devices looked up by name, not the default.)
         let settings = crate::tui::DeviceSettings::new();
-        let Ok(session) = start_playback(&silent_preview(), settings.selected_output_name()) else {
-            eprintln!("no output device; skipping");
-            return;
+        let session = match start_playback(&silent_preview(), settings.selected_output_name()) {
+            Ok(session) => session,
+            Err(err) if std::env::var_os("ASAK_REQUIRE_TEST_AUDIO").is_none() => {
+                eprintln!("no output device; skipping: {err}");
+                return;
+            }
+            Err(err) => panic!("failed to open the test output: {err}"),
         };
         let pointer = session.pointer.clone();
         let samples = Arc::downgrade(&session.samples);
 
-        sleep(Duration::from_millis(300));
-        assert!(pointer.load(Ordering::Relaxed) > 0, "stream never started");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while pointer.load(Ordering::Relaxed) == 0 {
+            assert!(std::time::Instant::now() < deadline, "stream never started");
+            sleep(Duration::from_millis(20));
+        }
 
         // Keep the data alive on purpose so only the stream state is measured.
         let keep = samples.upgrade();
