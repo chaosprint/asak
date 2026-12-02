@@ -12,6 +12,7 @@ mod render;
 mod runtime;
 mod settings;
 mod state;
+mod theme;
 mod util;
 mod waveform;
 

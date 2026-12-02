@@ -13,13 +13,6 @@ pub(crate) enum SettingsLevel {
 }
 
 impl SettingsField {
-    pub(crate) fn index(self) -> usize {
-        match self {
-            Self::PlaybackDevice => 0,
-            Self::RecordingDevice => 1,
-        }
-    }
-
     pub(crate) fn next(self) -> Self {
         match self {
             Self::PlaybackDevice => Self::RecordingDevice,
@@ -113,6 +106,14 @@ impl DeviceSettings {
         self.cycle_current_forward();
     }
 
+    pub(crate) fn next_input_device(&mut self) {
+        cycle_index(&mut self.selected_input, self.input_devices.len(), true);
+    }
+
+    pub(crate) fn previous_input_device(&mut self) {
+        cycle_index(&mut self.selected_input, self.input_devices.len(), false);
+    }
+
     pub(crate) fn select_previous_device(&mut self) {
         self.cycle_current_backward();
     }
@@ -149,18 +150,6 @@ impl DeviceSettings {
         self.input_devices
             .get(self.selected_input)
             .map(String::as_str)
-    }
-
-    pub(crate) fn active_selected_index(&self) -> Option<usize> {
-        match self.focused_field {
-            SettingsField::PlaybackDevice if !self.output_devices.is_empty() => {
-                Some(self.selected_output)
-            }
-            SettingsField::RecordingDevice if !self.input_devices.is_empty() => {
-                Some(self.selected_input)
-            }
-            _ => None,
-        }
     }
 }
 

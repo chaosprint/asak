@@ -1,7 +1,6 @@
 use anyhow::Result;
-use cpal::Stream;
 use crossbeam::channel::{unbounded, Receiver, Sender, TryRecvError};
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::widgets::ListState;
 use std::{
     path::PathBuf,
@@ -14,7 +13,10 @@ use std::{
 };
 
 use crate::tui::{
-    audio::{load_audio_preview, load_browser_entries, start_playback, start_recording_session},
+    audio::{
+        load_audio_preview, load_browser_entries, start_playback, start_recording_session,
+        OwnedStream,
+    },
     char_to_byte_index, default_recording_cursor, default_recording_name, downmix_interleaved,
     DeviceSettings, RECENT_WAVEFORM_VIEW_SECONDS,
 };
@@ -24,6 +26,7 @@ pub(crate) enum ActiveTab {
     Play,
     Rec,
     Settings,
+    About,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,28 +36,38 @@ pub(crate) enum NavigationLevel {
 }
 
 impl ActiveTab {
+    /// Menu order on the home screen.
+    pub(crate) const ALL: [Self; 4] = [Self::Play, Self::Rec, Self::Settings, Self::About];
+
     pub(crate) fn index(self) -> usize {
+        Self::ALL.iter().position(|tab| *tab == self).unwrap_or(0)
+    }
+
+    pub(crate) fn title(self) -> &'static str {
         match self {
-            Self::Play => 0,
-            Self::Rec => 1,
-            Self::Settings => 2,
+            Self::Play => "play",
+            Self::Rec => "record",
+            Self::Settings => "settings",
+            Self::About => "about",
+        }
+    }
+
+    /// One-line description shown under the home menu.
+    pub(crate) fn tagline(self) -> &'static str {
+        match self {
+            Self::Play => "browse folders and preview audio files",
+            Self::Rec => "record from an input device to a wav file",
+            Self::Settings => "choose playback and recording devices",
+            Self::About => "version and project info",
         }
     }
 
     pub(crate) fn next(self) -> Self {
-        match self {
-            Self::Play => Self::Rec,
-            Self::Rec => Self::Settings,
-            Self::Settings => Self::Play,
-        }
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
     }
 
     pub(crate) fn previous(self) -> Self {
-        match self {
-            Self::Play => Self::Settings,
-            Self::Rec => Self::Play,
-            Self::Settings => Self::Rec,
-        }
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 }
 
@@ -70,6 +83,9 @@ pub(crate) struct BrowserEntry {
     pub(crate) name: String,
     pub(crate) path: PathBuf,
     pub(crate) kind: BrowserEntryKind,
+    /// File size in bytes; `None` for folders.
+    pub(crate) size: Option<u64>,
+    pub(crate) modified: Option<std::time::SystemTime>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,8 +114,25 @@ pub(crate) enum PlayView {
     PreviewError { path: PathBuf, message: String },
 }
 
+/// Which part of the Play browser receives keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlayFocus {
+    /// The search box at the top: typed characters edit the filter.
+    Filter,
+    /// The entry list: keys navigate and open entries.
+    List,
+}
+
+/// Filter state of a folder the browser descended from, restored on the way back up.
+#[derive(Debug, Clone)]
+pub(crate) struct PlayFilterFrame {
+    pub(crate) dir: PathBuf,
+    pub(crate) filter: String,
+    pub(crate) selected: Option<PathBuf>,
+}
+
 pub(crate) struct PlaybackSession {
-    pub(crate) _stream: Stream,
+    pub(crate) _stream: OwnedStream,
     pub(crate) is_paused: Arc<AtomicBool>,
     pub(crate) pointer: Arc<AtomicUsize>,
     pub(crate) samples: Arc<Vec<Vec<f32>>>,
@@ -113,7 +146,7 @@ pub(crate) enum RecordingMessage {
 }
 
 pub(crate) struct RecordingSession {
-    pub(crate) _stream: Stream,
+    pub(crate) _stream: OwnedStream,
     pub(crate) rx: Receiver<Vec<f32>>,
     pub(crate) writer_tx: Sender<RecordingMessage>,
     pub(crate) output_path: PathBuf,
@@ -136,6 +169,14 @@ pub(crate) struct App {
     pub(crate) play_dir: PathBuf,
     pub(crate) play_entries: Vec<BrowserEntry>,
     pub(crate) play_list_state: ListState,
+    /// Filter typed for the current folder.
+    pub(crate) play_filter: String,
+    /// Indices into `play_entries` that match `play_filter`.
+    pub(crate) play_visible: Vec<usize>,
+    pub(crate) play_filter_stack: Vec<PlayFilterFrame>,
+    pub(crate) play_focus: PlayFocus,
+    /// Rows moved by PageUp/PageDown; updated from the terminal height.
+    pub(crate) play_page_size: usize,
     pub(crate) play_view: PlayView,
     pub(crate) playback_session: Option<PlaybackSession>,
     pub(crate) rec_file_name: String,
@@ -153,17 +194,18 @@ impl App {
         let rec_cursor_position = default_recording_cursor(&rec_file_name);
         let play_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let play_entries = load_browser_entries(&play_dir);
-        let mut play_list_state = ListState::default();
-        if !play_entries.is_empty() {
-            play_list_state.select(Some(0));
-        }
 
-        Self {
+        let mut app = Self {
             active_tab: ActiveTab::Play,
             navigation_level: NavigationLevel::TabSelect,
             play_dir,
             play_entries,
-            play_list_state,
+            play_list_state: ListState::default(),
+            play_filter: String::new(),
+            play_visible: Vec::new(),
+            play_filter_stack: Vec::new(),
+            play_focus: PlayFocus::Filter,
+            play_page_size: 10,
             play_view: PlayView::Browser,
             playback_session: None,
             rec_file_name,
@@ -173,7 +215,9 @@ impl App {
             pending_recording_stop: None,
             recording_error: None,
             last_recording_path: None,
-        }
+        };
+        app.apply_play_filter(None);
+        app
     }
 
     pub(crate) fn next_tab(&mut self) {
@@ -191,7 +235,85 @@ impl App {
         {
             self.reset_recording_name();
         }
+        if self.active_tab == ActiveTab::Play && self.is_in_play_browser() {
+            self.play_focus = PlayFocus::Filter;
+        }
         self.navigation_level = NavigationLevel::TabContent;
+    }
+
+    pub(crate) fn handle_play_browser_key(&mut self, key: KeyCode, modifiers: KeyModifiers) {
+        match self.play_focus {
+            PlayFocus::Filter => match key {
+                KeyCode::Down | KeyCode::Enter | KeyCode::Tab => self.focus_play_list(0),
+                KeyCode::PageDown => self.focus_play_list(self.play_page_size.saturating_sub(1)),
+                KeyCode::Backspace if !self.play_filter.is_empty() => self.pop_play_filter_char(),
+                KeyCode::Backspace => self.go_to_parent_directory(),
+                KeyCode::Char(ch)
+                    if !ch.is_control()
+                        && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.push_play_filter_char(ch);
+                }
+                _ => {}
+            },
+            PlayFocus::List => match key {
+                KeyCode::Up | KeyCode::Char('k') => self.move_play_selection_up(1),
+                KeyCode::Down | KeyCode::Char('j') => self.move_play_selection_down(1),
+                KeyCode::PageUp => self.move_play_selection_up(self.play_page_size),
+                KeyCode::PageDown => self.move_play_selection_down(self.play_page_size),
+                KeyCode::Home => self.select_play_index(0),
+                KeyCode::End => self.select_play_index(usize::MAX),
+                KeyCode::Char('/') | KeyCode::BackTab => self.play_focus = PlayFocus::Filter,
+                KeyCode::Enter => self.activate_selected_entry(),
+                KeyCode::Backspace => self.go_to_parent_directory(),
+                _ => {}
+            },
+        }
+    }
+
+    /// Moves from the search box into the list, `offset` rows below the current selection.
+    fn focus_play_list(&mut self, offset: usize) {
+        if self.play_visible.is_empty() {
+            return;
+        }
+        self.play_focus = PlayFocus::List;
+        let current = self.play_list_state.selected().unwrap_or(0);
+        self.select_play_index(current.saturating_add(offset));
+    }
+
+    /// Moves the selection up; at the top of the list, focus returns to the search box.
+    fn move_play_selection_up(&mut self, rows: usize) {
+        match self.play_list_state.selected() {
+            Some(0) | None => self.play_focus = PlayFocus::Filter,
+            Some(index) => self.select_play_index(index.saturating_sub(rows)),
+        }
+    }
+
+    fn move_play_selection_down(&mut self, rows: usize) {
+        let current = self.play_list_state.selected().unwrap_or(0);
+        self.select_play_index(current.saturating_add(rows));
+    }
+
+    fn select_play_index(&mut self, index: usize) {
+        let selected = match self.play_visible.len() {
+            0 => None,
+            len => Some(index.min(len - 1)),
+        };
+        self.play_list_state.select(selected);
+        self.keep_play_selection_visible();
+    }
+
+    /// Scrolls the list (the `ListState` offset) just enough to show the selection.
+    fn keep_play_selection_visible(&mut self) {
+        let rows = self.play_page_size.max(1);
+        let offset = self.play_list_state.offset();
+        let offset = match self.play_list_state.selected() {
+            None => 0,
+            Some(selected) if selected < offset => selected,
+            Some(selected) if selected >= offset + rows => selected + 1 - rows,
+            Some(_) => offset,
+        };
+        *self.play_list_state.offset_mut() = offset;
     }
 
     pub(crate) fn leave_active_tab(&mut self) {
@@ -214,36 +336,54 @@ impl App {
         !self.is_in_play_browser()
     }
 
-    pub(crate) fn select_next_file(&mut self) {
-        if self.play_entries.is_empty() {
-            self.play_list_state.select(None);
-            return;
-        }
-
-        let next = match self.play_list_state.selected() {
-            Some(index) => (index + 1).min(self.play_entries.len() - 1),
-            None => 0,
-        };
-        self.play_list_state.select(Some(next));
-    }
-
-    pub(crate) fn select_previous_file(&mut self) {
-        if self.play_entries.is_empty() {
-            self.play_list_state.select(None);
-            return;
-        }
-
-        let previous = match self.play_list_state.selected() {
-            Some(index) => index.saturating_sub(1),
-            None => 0,
-        };
-        self.play_list_state.select(Some(previous));
-    }
-
     pub(crate) fn selected_entry(&self) -> Option<&BrowserEntry> {
         self.play_list_state
             .selected()
-            .and_then(|index| self.play_entries.get(index))
+            .and_then(|index| self.play_visible.get(index))
+            .and_then(|&index| self.play_entries.get(index))
+    }
+
+    /// Entries of the current folder that match the filter, in display order.
+    pub(crate) fn visible_entries(&self) -> impl Iterator<Item = &BrowserEntry> {
+        self.play_visible
+            .iter()
+            .filter_map(|&index| self.play_entries.get(index))
+    }
+
+    /// Recomputes the visible entries and selects `select_path` if it is still
+    /// visible, otherwise the first match.
+    fn apply_play_filter(&mut self, select_path: Option<&std::path::Path>) {
+        let needle = self.play_filter.to_lowercase();
+        self.play_visible = self
+            .play_entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| needle.is_empty() || entry.name.to_lowercase().contains(&needle))
+            .map(|(index, _)| index)
+            .collect();
+
+        let selected = select_path
+            .and_then(|path| self.visible_entries().position(|entry| entry.path == path))
+            .or_else(|| (!self.play_visible.is_empty()).then_some(0));
+        self.play_list_state.select(selected);
+        self.keep_play_selection_visible();
+    }
+
+    pub(crate) fn push_play_filter_char(&mut self, ch: char) {
+        self.play_filter.push(ch);
+        self.apply_play_filter(None);
+    }
+
+    pub(crate) fn pop_play_filter_char(&mut self) {
+        self.play_filter.pop();
+        let selected = self.selected_entry().map(|entry| entry.path.clone());
+        self.apply_play_filter(selected.as_deref());
+    }
+
+    pub(crate) fn clear_play_filter(&mut self) {
+        let selected = self.selected_entry().map(|entry| entry.path.clone());
+        self.play_filter.clear();
+        self.apply_play_filter(selected.as_deref());
     }
 
     pub(crate) fn activate_selected_entry(&mut self) {
@@ -252,9 +392,8 @@ impl App {
         };
 
         match entry.kind {
-            BrowserEntryKind::Parent | BrowserEntryKind::Directory => {
-                self.change_directory(entry.path);
-            }
+            BrowserEntryKind::Parent => self.go_to_parent_directory(),
+            BrowserEntryKind::Directory => self.enter_child_directory(entry.path),
             BrowserEntryKind::AudioFile => {
                 self.stop_playback();
                 self.play_view = match load_audio_preview(&entry.path) {
@@ -280,9 +419,39 @@ impl App {
         }
     }
 
+    /// Enters a sub folder with an empty, focused search box, remembering this
+    /// folder's filter.
+    fn enter_child_directory(&mut self, next_dir: PathBuf) {
+        self.play_filter_stack.push(PlayFilterFrame {
+            dir: self.play_dir.clone(),
+            filter: std::mem::take(&mut self.play_filter),
+            selected: Some(next_dir.clone()),
+        });
+        self.change_directory(next_dir, String::new(), None);
+        self.play_focus = PlayFocus::Filter;
+    }
+
+    /// Goes up one folder, restoring the filter that folder had when it was left
+    /// and putting the cursor back on the folder we came from.
     pub(crate) fn go_to_parent_directory(&mut self) {
-        if let Some(parent) = self.play_dir.parent() {
-            self.change_directory(parent.to_path_buf());
+        let Some(parent) = self.play_dir.parent().map(|parent| parent.to_path_buf()) else {
+            return;
+        };
+        self.play_focus = PlayFocus::List;
+
+        match self.play_filter_stack.pop() {
+            Some(frame) if frame.dir == parent => {
+                self.change_directory(parent, frame.filter, frame.selected);
+            }
+            _ => {
+                // Went above where the history starts: nothing to restore.
+                self.play_filter_stack.clear();
+                let came_from = self.play_dir.clone();
+                self.change_directory(parent, String::new(), Some(came_from));
+            }
+        }
+        if self.play_visible.is_empty() {
+            self.play_focus = PlayFocus::Filter;
         }
     }
 
@@ -291,16 +460,13 @@ impl App {
         self.play_view = PlayView::Browser;
     }
 
-    pub(crate) fn change_directory(&mut self, next_dir: PathBuf) {
+    fn change_directory(&mut self, next_dir: PathBuf, filter: String, select: Option<PathBuf>) {
         self.stop_playback();
         self.play_dir = next_dir;
         self.play_entries = load_browser_entries(&self.play_dir);
         self.play_view = PlayView::Browser;
-        if self.play_entries.is_empty() {
-            self.play_list_state.select(None);
-        } else {
-            self.play_list_state.select(Some(0));
-        }
+        self.play_filter = filter;
+        self.apply_play_filter(select.as_deref());
     }
 
     fn sync_play_browser_to_path(&mut self, path: &std::path::Path) {
@@ -308,17 +474,13 @@ impl App {
             return;
         };
 
-        self.stop_playback();
-        self.play_dir = parent.to_path_buf();
-        self.play_entries = load_browser_entries(&self.play_dir);
-        self.play_view = PlayView::Browser;
-
-        let selected_index = self
-            .play_entries
-            .iter()
-            .position(|entry| entry.path == path)
-            .or_else(|| (!self.play_entries.is_empty()).then_some(0));
-        self.play_list_state.select(selected_index);
+        // Jumping to the new recording starts a fresh browsing history.
+        self.play_filter_stack.clear();
+        self.change_directory(
+            parent.to_path_buf(),
+            String::new(),
+            Some(path.to_path_buf()),
+        );
     }
 
     pub(crate) fn stop_playback(&mut self) {
@@ -500,6 +662,13 @@ impl App {
         match key {
             KeyCode::Enter if self.recording_session.is_some() => self.stop_recording(),
             KeyCode::Enter => self.start_recording(),
+            // The input device can only change before the stream is opened.
+            KeyCode::Up if self.recording_session.is_none() => {
+                self.device_settings.previous_input_device();
+            }
+            KeyCode::Down if self.recording_session.is_none() => {
+                self.device_settings.next_input_device();
+            }
             KeyCode::Left if self.recording_session.is_none() => self.move_rec_cursor_left(),
             KeyCode::Right if self.recording_session.is_none() => self.move_rec_cursor_right(),
             KeyCode::Home if self.recording_session.is_none() => self.rec_cursor_position = 0,
@@ -548,4 +717,166 @@ pub(crate) struct PlaybackSnapshot {
     pub(crate) frame_len: usize,
     pub(crate) sample_rate: f64,
     pub(crate) samples: Arc<Vec<Vec<f32>>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    fn press(app: &mut App, key: KeyCode) {
+        app.handle_play_browser_key(key, KeyModifiers::NONE);
+    }
+
+    fn type_str(app: &mut App, text: &str) {
+        for ch in text.chars() {
+            press(app, KeyCode::Char(ch));
+        }
+    }
+
+    fn visible_names(app: &App) -> Vec<String> {
+        app.visible_entries()
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    fn selected_name(app: &App) -> String {
+        app.selected_entry().unwrap().name.clone()
+    }
+
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("asak-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn app_in(root: &std::path::Path) -> App {
+        let mut app = App::new();
+        app.change_directory(root.to_path_buf(), String::new(), None);
+        app.active_tab = ActiveTab::Play;
+        app.enter_active_tab();
+        app
+    }
+
+    #[test]
+    fn hides_dot_entries() {
+        let root = temp_root("hidden");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("takes")).unwrap();
+        std::fs::write(root.join("._take.wav"), b"").unwrap();
+        std::fs::write(root.join("take.wav"), b"").unwrap();
+
+        let app = app_in(&root);
+        assert_eq!(visible_names(&app), ["..", "takes", "take.wav"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keys_type_only_in_search_box_and_filter_is_per_folder() {
+        let root = temp_root("filter");
+        std::fs::create_dir_all(root.join("meeting")).unwrap();
+        std::fs::create_dir_all(root.join("music")).unwrap();
+        std::fs::write(root.join("meet-notes.wav"), b"").unwrap();
+        std::fs::write(root.join("other.wav"), b"").unwrap();
+        std::fs::write(root.join("meeting").join("intro.wav"), b"").unwrap();
+
+        // Entering Play puts the cursor in the search box: "m" filters right away.
+        let mut app = app_in(&root);
+        assert_eq!(app.play_focus, PlayFocus::Filter);
+        type_str(&mut app, "M");
+        assert_eq!(visible_names(&app), ["meeting", "music", "meet-notes.wav"]);
+        type_str(&mut app, "eet");
+        assert_eq!(visible_names(&app), ["meeting", "meet-notes.wav"]);
+
+        // Down moves into the list; there letters navigate instead of typing.
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.play_focus, PlayFocus::List);
+        assert_eq!(selected_name(&app), "meeting");
+        type_str(&mut app, "j");
+        assert_eq!(selected_name(&app), "meet-notes.wav");
+        type_str(&mut app, "x");
+        assert_eq!(app.play_filter, "Meet");
+        type_str(&mut app, "k");
+        assert_eq!(selected_name(&app), "meeting");
+
+        // Up at the top of the list goes back to the search box.
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.play_focus, PlayFocus::Filter);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.play_focus, PlayFocus::List);
+
+        // Entering a folder starts unfiltered, with the search box focused.
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.play_dir, root.join("meeting"));
+        assert!(app.play_filter.is_empty());
+        assert_eq!(app.play_focus, PlayFocus::Filter);
+        assert_eq!(visible_names(&app), ["..", "intro.wav"]);
+
+        // Backspace in an empty search box goes up and restores the parent's
+        // filter, with the cursor on the folder we came from.
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.play_dir, root);
+        assert_eq!(app.play_filter, "Meet");
+        assert_eq!(app.play_focus, PlayFocus::List);
+        assert_eq!(selected_name(&app), "meeting");
+
+        // "/" returns to the search box, where Backspace edits the filter.
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.play_filter, "Mee");
+        assert_eq!(app.play_dir, root);
+
+        app.clear_play_filter();
+        assert_eq!(app.play_entries.len(), app.play_visible.len());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn page_keys_move_by_page() {
+        let root = temp_root("paging");
+        for index in 0..30 {
+            std::fs::write(root.join(format!("take-{index:02}.wav")), b"").unwrap();
+        }
+
+        let mut app = app_in(&root);
+        app.play_page_size = 10;
+
+        // PageDown from the search box lands a page into the list.
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.play_focus, PlayFocus::List);
+        assert_eq!(app.play_list_state.selected(), Some(9));
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.play_list_state.selected(), Some(19));
+        press(&mut app, KeyCode::End);
+        assert_eq!(selected_name(&app), "take-29.wav");
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(selected_name(&app), "take-29.wav");
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.play_list_state.selected(), Some(20));
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.play_list_state.selected(), Some(0));
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.play_focus, PlayFocus::Filter);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn up_down_switch_input_device_before_recording() {
+        let mut app = App::new();
+        app.device_settings.input_devices = vec!["mic".into(), "interface".into(), "usb".into()];
+        app.device_settings.selected_input = 0;
+        let name_before = app.rec_file_name.clone();
+
+        app.handle_rec_key(KeyCode::Down);
+        assert_eq!(app.device_settings.selected_input_name(), Some("interface"));
+        app.handle_rec_key(KeyCode::Up);
+        app.handle_rec_key(KeyCode::Up);
+        assert_eq!(app.device_settings.selected_input_name(), Some("usb"));
+        // Switching the device leaves the file name alone.
+        assert_eq!(app.rec_file_name, name_before);
+    }
 }

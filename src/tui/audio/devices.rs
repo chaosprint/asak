@@ -5,10 +5,10 @@ pub(crate) fn available_output_devices() -> Result<(Vec<String>, Option<String>)
     let host = cpal::default_host();
     let default_name = host
         .default_output_device()
-        .and_then(|device| device.name().ok());
+        .and_then(|device| device_name(&device));
     let mut names = host
         .output_devices()?
-        .filter_map(|device| device.name().ok())
+        .filter_map(|device| device_name(&device))
         .collect::<Vec<_>>();
     move_default_to_front(&mut names, default_name.as_deref());
     Ok((names, default_name))
@@ -18,13 +18,21 @@ pub(crate) fn available_input_devices() -> Result<(Vec<String>, Option<String>)>
     let host = cpal::default_host();
     let default_name = host
         .default_input_device()
-        .and_then(|device| device.name().ok());
+        .and_then(|device| device_name(&device));
     let mut names = host
         .input_devices()?
-        .filter_map(|device| device.name().ok())
+        .filter_map(|device| device_name(&device))
         .collect::<Vec<_>>();
     move_default_to_front(&mut names, default_name.as_deref());
     Ok((names, default_name))
+}
+
+/// The human-readable name shown in Settings and used to pick a device.
+pub(super) fn device_name(device: &cpal::Device) -> Option<String> {
+    device
+        .description()
+        .ok()
+        .map(|description| description.name().to_string())
 }
 
 pub(super) fn resolve_output_device(preferred_name: Option<&str>) -> Result<cpal::Device> {
@@ -32,7 +40,7 @@ pub(super) fn resolve_output_device(preferred_name: Option<&str>) -> Result<cpal
     if let Some(name) = preferred_name {
         if let Some(device) = host
             .output_devices()?
-            .find(|device| device.name().ok().as_deref() == Some(name))
+            .find(|device| device_name(device).as_deref() == Some(name))
         {
             return Ok(device);
         }
@@ -47,7 +55,7 @@ pub(super) fn resolve_input_device(preferred_name: Option<&str>) -> Result<cpal:
     if let Some(name) = preferred_name {
         if let Some(device) = host
             .input_devices()?
-            .find(|device| device.name().ok().as_deref() == Some(name))
+            .find(|device| device_name(device).as_deref() == Some(name))
         {
             return Ok(device);
         }

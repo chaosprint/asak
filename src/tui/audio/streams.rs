@@ -6,7 +6,7 @@ use dasp_signal::Signal as DaspSignal;
 use hound::{SampleFormat as WavSampleFormat, WavSpec, WavWriter};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc,
+    Arc, Weak,
 };
 use std::time::Instant;
 
@@ -14,7 +14,22 @@ use crate::tui::{
     default_recording_name, AudioPreview, PlaybackSession, RecordingMessage, RecordingSession,
 };
 
-use super::devices::{resolve_input_device, resolve_output_device};
+use super::devices::{device_name, resolve_input_device, resolve_output_device};
+
+/// A cpal stream that is stopped when it is dropped.
+///
+/// cpal 0.15 on macOS leaked every stream opened on a device chosen by name:
+/// its device-disconnect listener held a clone of the stream, so dropping it
+/// never stopped the audio unit and playback (or the microphone) carried on.
+/// That is fixed upstream since cpal 0.16. Pausing on drop stays as a cheap
+/// safeguard against any backend that is slow or late to stop.
+pub(crate) struct OwnedStream(cpal::Stream);
+
+impl Drop for OwnedStream {
+    fn drop(&mut self) {
+        let _ = self.0.pause();
+    }
+}
 
 pub(crate) fn start_playback(
     preview: &AudioPreview,
@@ -25,7 +40,7 @@ pub(crate) fn start_playback(
     let config = device.default_output_config()?;
 
     let output_channels = config.channels() as usize;
-    let output_sample_rate = config.sample_rate().0 as f64;
+    let output_sample_rate = config.sample_rate() as f64;
     let source_channels = preview.samples.len().max(1);
 
     let mut resampled_data = vec![Vec::new(); output_channels];
@@ -56,7 +71,7 @@ pub(crate) fn start_playback(
         cpal::SampleFormat::F32 => build_stream::<f32>(
             &device,
             &config.into(),
-            samples.clone(),
+            Arc::downgrade(&samples),
             pointer.clone(),
             is_paused.clone(),
             frame_len,
@@ -65,7 +80,7 @@ pub(crate) fn start_playback(
         cpal::SampleFormat::I16 => build_stream::<i16>(
             &device,
             &config.into(),
-            samples.clone(),
+            Arc::downgrade(&samples),
             pointer.clone(),
             is_paused.clone(),
             frame_len,
@@ -74,7 +89,7 @@ pub(crate) fn start_playback(
         cpal::SampleFormat::U16 => build_stream::<u16>(
             &device,
             &config.into(),
-            samples.clone(),
+            Arc::downgrade(&samples),
             pointer.clone(),
             is_paused.clone(),
             frame_len,
@@ -83,7 +98,7 @@ pub(crate) fn start_playback(
         cpal::SampleFormat::I32 => build_stream::<i32>(
             &device,
             &config.into(),
-            samples.clone(),
+            Arc::downgrade(&samples),
             pointer.clone(),
             is_paused.clone(),
             frame_len,
@@ -92,7 +107,7 @@ pub(crate) fn start_playback(
         cpal::SampleFormat::U32 => build_stream::<u32>(
             &device,
             &config.into(),
-            samples.clone(),
+            Arc::downgrade(&samples),
             pointer.clone(),
             is_paused.clone(),
             frame_len,
@@ -104,7 +119,7 @@ pub(crate) fn start_playback(
     stream.play()?;
 
     Ok(PlaybackSession {
-        _stream: stream,
+        _stream: OwnedStream(stream),
         is_paused,
         pointer,
         samples,
@@ -119,11 +134,9 @@ pub(crate) fn start_recording_session(
 ) -> Result<RecordingSession> {
     let device = resolve_input_device(preferred_device_name)
         .context("No configured recording device available")?;
-    let device_name = device
-        .name()
-        .unwrap_or_else(|_| "Unknown input device".to_string());
+    let device_name = device_name(&device).unwrap_or_else(|| "Unknown input device".to_string());
     let config = device.default_input_config()?;
-    let sample_rate = config.sample_rate().0 as f64;
+    let sample_rate = config.sample_rate() as f64;
     let channels = config.channels() as usize;
 
     let output_path = recording_output_path(name)?;
@@ -133,7 +146,7 @@ pub(crate) fn start_recording_session(
 
     let writer_spec = WavSpec {
         channels: channels as u16,
-        sample_rate: config.sample_rate().0,
+        sample_rate: config.sample_rate(),
         bits_per_sample: 32,
         sample_format: WavSampleFormat::Float,
     };
@@ -213,7 +226,7 @@ pub(crate) fn start_recording_session(
     stream.play()?;
 
     Ok(RecordingSession {
-        _stream: stream,
+        _stream: OwnedStream(stream),
         rx,
         writer_tx,
         output_path,
@@ -230,7 +243,9 @@ pub(crate) fn start_recording_session(
 fn build_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    samples: Arc<Vec<Vec<f32>>>,
+    // Weak: if a backend ever keeps the stream (and this callback) alive
+    // after the session is dropped, the decoded audio is still freed.
+    samples: Weak<Vec<Vec<f32>>>,
     pointer: Arc<AtomicUsize>,
     is_paused: Arc<AtomicBool>,
     frame_len: usize,
@@ -243,27 +258,33 @@ where
     Ok(device.build_output_stream(
         config,
         move |output: &mut [T], _: &cpal::OutputCallbackInfo| {
-            for frame in output.chunks_mut(channel_count) {
-                let frame_index = pointer.load(Ordering::Relaxed);
+            // Silence once the session is gone or while paused.
+            let samples = samples.upgrade();
+            let playing = samples
+                .as_ref()
+                .filter(|_| !is_paused.load(Ordering::Relaxed));
+            let mut frame_index = pointer.load(Ordering::Relaxed);
 
+            for frame in output.chunks_mut(channel_count) {
                 for (channel_index, sample) in frame.iter_mut().enumerate() {
-                    let value = samples
-                        .get(channel_index)
+                    let value = playing
+                        .and_then(|samples| samples.get(channel_index))
                         .and_then(|channel| channel.get(frame_index))
                         .copied()
                         .unwrap_or(0.0);
                     *sample = T::from_sample(value);
                 }
 
-                if !is_paused.load(Ordering::Relaxed) {
-                    let next = if frame_index + 1 < frame_len {
+                if playing.is_some() {
+                    frame_index = if frame_index + 1 < frame_len {
                         frame_index + 1
                     } else {
                         0
                     };
-                    pointer.store(next, Ordering::Relaxed);
                 }
             }
+
+            pointer.store(frame_index, Ordering::Relaxed);
         },
         err_fn,
         None,
@@ -305,4 +326,60 @@ fn recording_output_path(name: &str) -> Result<std::path::PathBuf> {
     let mut path = std::env::current_dir()?.join(file_name);
     path.set_extension("wav");
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{path::PathBuf, thread::sleep, time::Duration};
+
+    /// Two seconds of silence, so the test makes no sound.
+    fn silent_preview() -> AudioPreview {
+        let sample_rate = 48_000.0;
+        let frames = 2 * 48_000;
+        AudioPreview {
+            name: "silence.wav".into(),
+            path: PathBuf::from("silence.wav"),
+            format: "WAV".into(),
+            duration: 2.0,
+            sample_rate,
+            channels: 1,
+            samples: vec![vec![0.0; frames]],
+            waveform: Vec::new(),
+            meters: Vec::new(),
+        }
+    }
+
+    /// Dropping a playback session must stop the output stream and free the
+    /// decoded audio. Guards against the cpal 0.15 macOS leak, where a stream
+    /// kept itself alive through its own disconnect listener.
+    #[test]
+    fn dropping_playback_stops_audio_and_frees_samples() {
+        // Like the app: always ask for the device chosen in Settings by name.
+        // (cpal 0.15 only leaked for devices looked up by name, not the default.)
+        let settings = crate::tui::DeviceSettings::new();
+        let Ok(session) = start_playback(&silent_preview(), settings.selected_output_name()) else {
+            eprintln!("no output device; skipping");
+            return;
+        };
+        let pointer = session.pointer.clone();
+        let samples = Arc::downgrade(&session.samples);
+
+        sleep(Duration::from_millis(300));
+        assert!(pointer.load(Ordering::Relaxed) > 0, "stream never started");
+
+        // Keep the data alive on purpose so only the stream state is measured.
+        let keep = samples.upgrade();
+        drop(session);
+        let after_drop = pointer.load(Ordering::Relaxed);
+        sleep(Duration::from_millis(300));
+        assert_eq!(
+            pointer.load(Ordering::Relaxed),
+            after_drop,
+            "audio callback kept running after the session was dropped"
+        );
+
+        drop(keep);
+        assert!(samples.upgrade().is_none(), "decoded audio was leaked");
+    }
 }

@@ -17,17 +17,32 @@ pub(crate) fn load_browser_entries(root: &Path) -> Vec<BrowserEntry> {
             .unwrap_or_default()
             .to_string();
 
-        if path.is_dir() {
+        // Hidden entries (".git", "._foo.wav" resource forks, ...) are never shown.
+        if name.starts_with('.') {
+            continue;
+        }
+
+        // Follows symlinks, like the old is_dir()/is_file() checks did.
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        let modified = metadata.modified().ok();
+
+        if metadata.is_dir() {
             directories.push(BrowserEntry {
                 name,
                 path,
                 kind: BrowserEntryKind::Directory,
+                size: None,
+                modified,
             });
-        } else if path.is_file() && is_supported_audio_file(&path) {
+        } else if metadata.is_file() && is_supported_audio_file(&path) {
             audio_files.push(BrowserEntry {
                 name,
                 path,
                 kind: BrowserEntryKind::AudioFile,
+                size: Some(metadata.len()),
+                modified,
             });
         }
     }
@@ -41,6 +56,8 @@ pub(crate) fn load_browser_entries(root: &Path) -> Vec<BrowserEntry> {
             name: "..".to_string(),
             path: parent.to_path_buf(),
             kind: BrowserEntryKind::Parent,
+            size: None,
+            modified: None,
         });
     }
     all_entries.extend(directories);

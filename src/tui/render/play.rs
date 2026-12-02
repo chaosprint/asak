@@ -1,23 +1,50 @@
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    layout::{Alignment, Constraint, Layout, Rect},
+    style::{Modifier, Style},
     symbols,
     text::{Line, Span},
-    widgets::{canvas::Canvas, Block, Borders, List, ListItem, Paragraph, Wrap},
+    widgets::{canvas::Canvas, Paragraph, Wrap},
 };
 
-use crate::tui::draw_waveform;
+use super::{body_area, column, row, split_line};
 use crate::tui::{
-    build_dynamic_meter_levels, format_duration, format_sample_rate, render_preview_meter,
-    resample_levels, App, AudioPreview, BrowserEntryKind, PlayView, PlaybackSnapshot,
-    BRAILLE_PIXELS_PER_CELL_X, BRAILLE_PIXELS_PER_CELL_Y, WAVEFORM_BAR_GAP_DOTS,
-    WAVEFORM_BAR_WIDTH_DOTS,
+    build_dynamic_meter_levels, display_dir, draw_waveform, format_channels, format_duration,
+    format_modified, format_sample_rate, format_size, render_preview_meter, resample_levels,
+    text_width, theme, truncate_end, truncate_start, App, AudioPreview, BrowserEntry,
+    BrowserEntryKind, PlayFocus, PlayView, PlaybackSnapshot, BRAILLE_PIXELS_PER_CELL_X,
+    BRAILLE_PIXELS_PER_CELL_Y, WAVEFORM_BAR_GAP_DOTS, WAVEFORM_BAR_WIDTH_DOTS,
 };
 
-pub(crate) fn render_play_tab(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
+const BROWSER_WIDTH: u16 = 88;
+const BROWSER_HEIGHT: u16 = 30;
+/// Title, gap, search, gap.
+const BROWSER_HEADER_ROWS: u16 = 4;
+const PREVIEW_WIDTH: u16 = 100;
+const PREVIEW_HEIGHT: u16 = 28;
+
+const MARKER_WIDTH: usize = 2;
+const SIZE_WIDTH: usize = 9;
+const DATE_WIDTH: usize = 12;
+/// Right margin kept free for the ↑/↓ scroll hints.
+const SCROLL_HINT_WIDTH: usize = 2;
+
+fn browser_column(body: Rect) -> Rect {
+    column(body, BROWSER_WIDTH, BROWSER_HEIGHT)
+}
+
+/// Number of list rows the browser shows on a screen of this size; also the
+/// distance PageUp/PageDown move.
+pub(crate) fn play_list_rows(screen: Rect) -> usize {
+    let list = browser_column(body_area(screen))
+        .height
+        .saturating_sub(BROWSER_HEADER_ROWS);
+    (list as usize).max(1)
+}
+
+pub(super) fn render_play(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
     match &app.play_view {
-        PlayView::Browser => render_play_browser_details(area, frame, app),
-        PlayView::Preview(preview) => render_play_preview(
+        PlayView::Browser => render_browser(area, frame, app),
+        PlayView::Preview(preview) => render_preview(
             area,
             frame,
             preview,
@@ -25,97 +52,235 @@ pub(crate) fn render_play_tab(area: Rect, frame: &mut ratatui::Frame<'_>, app: &
             app.playback_snapshot(),
         ),
         PlayView::PreviewError { path, message } => {
-            render_play_preview_error(area, frame, path, message)
+            render_preview_error(area, frame, path, message)
         }
     }
 }
 
-pub(crate) fn render_play_sidebar(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
-    let items = if app.play_entries.is_empty() {
-        vec![ListItem::new(
-            "No folders or supported audio files found in the current directory.",
-        )]
-    } else {
-        app.play_entries
-            .iter()
-            .map(|entry| {
-                let label = match entry.kind {
-                    BrowserEntryKind::Parent => "../".to_string(),
-                    BrowserEntryKind::Directory => format!("{}/", entry.name),
-                    BrowserEntryKind::AudioFile => entry.name.clone(),
-                };
-                ListItem::new(label)
-            })
-            .collect()
-    };
+fn render_browser(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
+    let col = browser_column(area);
+    let width = col.width as usize;
+    let searching = app.play_focus == PlayFocus::Filter;
 
-    let mut list_state = app.play_list_state.clone();
-    let file_list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title("Folders"))
-        .highlight_style(
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol(">> ");
-    frame.render_stateful_widget(file_list, area, &mut list_state);
-}
+    // Title and current folder.
+    let dir = truncate_start(&display_dir(&app.play_dir), width.saturating_sub(8));
+    split_line(
+        frame,
+        row(col, 0),
+        Line::from(Span::styled("play", theme::accent_bold())),
+        Line::from(Span::styled(dir, theme::dim())),
+    );
 
-fn render_play_browser_details(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
-    let preview_lines = if let Some(entry) = app.selected_entry() {
-        let selected_kind = match entry.kind {
-            BrowserEntryKind::Parent => "Parent directory",
-            BrowserEntryKind::Directory => "Directory",
-            BrowserEntryKind::AudioFile => "Audio file",
+    // Search box: a prompt, the typed text and an underline, no frame.
+    let mut search = vec![Span::styled(
+        "› ",
+        if searching {
+            theme::accent()
+        } else {
+            theme::faint()
+        },
+    )];
+    search.push(Span::styled(app.play_filter.clone(), theme::strong()));
+    if searching {
+        search.push(Span::styled(" ", theme::cursor()));
+    }
+    if app.play_filter.is_empty() {
+        let placeholder = if searching {
+            " type to search"
+        } else {
+            "press / to search"
         };
+        search.push(Span::styled(placeholder, theme::faint()));
+    }
 
-        vec![
-            Line::from(vec![
-                Span::styled("Current Dir: ", Style::default().fg(Color::Yellow)),
-                Span::raw(app.play_dir.display().to_string()),
-            ]),
-            Line::from(vec![
-                Span::styled("Selected: ", Style::default().fg(Color::Yellow)),
-                Span::raw(entry.name.clone()),
-            ]),
-            Line::from(vec![
-                Span::styled("Kind: ", Style::default().fg(Color::Yellow)),
-                Span::raw(selected_kind),
-            ]),
-            Line::from(vec![
-                Span::styled("Path: ", Style::default().fg(Color::Yellow)),
-                Span::raw(entry.path.display().to_string()),
-            ]),
-            Line::from(""),
-            Line::from("Enter opens folders and starts the selected audio preview."),
-            Line::from("The left pane stays on folders while the right pane shows details."),
-        ]
+    let total = count_items(app.play_entries.iter());
+    let shown = count_items(app.visible_entries());
+    let count = if app.play_filter.is_empty() {
+        format!("{total} items")
     } else {
-        vec![
-            Line::from(vec![
-                Span::styled("Current Dir: ", Style::default().fg(Color::Yellow)),
-                Span::raw(app.play_dir.display().to_string()),
-            ]),
-            Line::from(""),
-            Line::from("No folders or supported audio files found."),
-        ]
+        format!("{shown} of {total}")
     };
+    split_line(
+        frame,
+        row(col, 2),
+        Line::from(search),
+        Line::from(Span::styled(count, theme::dim())),
+    );
 
-    let preview = Paragraph::new(preview_lines)
-        .block(Block::default().borders(Borders::ALL).title("Play"))
-        .wrap(Wrap { trim: false });
-    frame.render_widget(preview, area);
+    let list_area = Rect {
+        y: col.y + BROWSER_HEADER_ROWS,
+        height: col.height.saturating_sub(BROWSER_HEADER_ROWS),
+        ..col
+    };
+    render_entries(list_area, frame, app);
 }
 
-fn render_play_preview(
+/// Counts real items, leaving out the `..` row.
+fn count_items<'a>(entries: impl Iterator<Item = &'a BrowserEntry>) -> usize {
+    entries
+        .filter(|entry| !matches!(entry.kind, BrowserEntryKind::Parent))
+        .count()
+}
+
+fn render_entries(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
+    let rows = area.height as usize;
+    if rows == 0 {
+        return;
+    }
+
+    let len = app.play_visible.len();
+    if len == 0 {
+        let message = if app.play_filter.is_empty() {
+            "no folders or audio files here".to_string()
+        } else {
+            format!("nothing matches “{}”", app.play_filter)
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(message, theme::dim())).alignment(Alignment::Center),
+            row(area, 1),
+        );
+        return;
+    }
+
+    let selected = app.play_list_state.selected();
+    // The state keeps the offset; re-clamp in case the terminal was resized.
+    let mut offset = app.play_list_state.offset();
+    if let Some(selected) = selected {
+        if selected < offset {
+            offset = selected;
+        } else if selected >= offset + rows {
+            offset = selected + 1 - rows;
+        }
+    }
+    let offset = offset.min(len.saturating_sub(rows));
+
+    let content_width = (area.width as usize).saturating_sub(SCROLL_HINT_WIDTH);
+    let show_date = content_width >= 52;
+    let show_size = content_width >= 36;
+    let meta_width =
+        if show_size { SIZE_WIDTH } else { 0 } + if show_date { 2 + DATE_WIDTH } else { 0 };
+    let name_width = content_width
+        .saturating_sub(MARKER_WIDTH + meta_width + 2)
+        .max(4);
+    let needle = app.play_filter.to_lowercase();
+
+    for (line_index, entry) in app.visible_entries().skip(offset).take(rows).enumerate() {
+        let is_selected =
+            app.play_focus == PlayFocus::List && selected == Some(offset + line_index);
+        let line = entry_line(
+            entry,
+            is_selected,
+            &needle,
+            name_width,
+            show_size,
+            show_date,
+        );
+        frame.render_widget(Paragraph::new(line), row(area, line_index as u16));
+    }
+
+    let hint_x = area.right().saturating_sub(1);
+    if offset > 0 {
+        frame.render_widget(
+            Paragraph::new(Span::styled("↑", theme::dim())),
+            Rect::new(hint_x, area.y, 1, 1),
+        );
+    }
+    if offset + rows < len {
+        frame.render_widget(
+            Paragraph::new(Span::styled("↓", theme::dim())),
+            Rect::new(hint_x, area.bottom() - 1, 1, 1),
+        );
+    }
+}
+
+fn entry_line(
+    entry: &BrowserEntry,
+    is_selected: bool,
+    needle: &str,
+    name_width: usize,
+    show_size: bool,
+    show_date: bool,
+) -> Line<'static> {
+    let label = match entry.kind {
+        BrowserEntryKind::Parent => "../".to_string(),
+        BrowserEntryKind::Directory => format!("{}/", entry.name),
+        BrowserEntryKind::AudioFile => entry.name.clone(),
+    };
+    let label = truncate_end(&label, name_width);
+
+    let (name_style, meta_style) = match (is_selected, &entry.kind) {
+        (true, _) => (theme::accent_bold(), theme::text()),
+        (false, BrowserEntryKind::Parent) => (theme::dim(), theme::dim()),
+        (false, BrowserEntryKind::Directory) => (theme::strong(), theme::dim()),
+        (false, BrowserEntryKind::AudioFile) => (theme::text(), theme::dim()),
+    };
+    let match_style = if is_selected {
+        theme::accent_bold().add_modifier(Modifier::UNDERLINED)
+    } else {
+        theme::accent()
+    };
+
+    let mut spans = vec![Span::styled(
+        if is_selected { "▸ " } else { "  " },
+        theme::accent(),
+    )];
+    spans.extend(highlight_match(&label, needle, name_style, match_style));
+    spans.push(Span::raw(
+        " ".repeat(name_width.saturating_sub(text_width(&label)) + 2),
+    ));
+
+    if show_size {
+        let size = entry.size.map(format_size).unwrap_or_default();
+        spans.push(Span::styled(format!("{size:>SIZE_WIDTH$}"), meta_style));
+    }
+    if show_date {
+        let date = entry.modified.map(format_modified).unwrap_or_default();
+        spans.push(Span::styled(format!("  {date:>DATE_WIDTH$}"), meta_style));
+    }
+    Line::from(spans)
+}
+
+/// Splits `label` so the first case-insensitive match of `needle` gets
+/// `match_style`.
+fn highlight_match(
+    label: &str,
+    needle: &str,
+    base: Style,
+    match_style: Style,
+) -> Vec<Span<'static>> {
+    let lower = label.to_lowercase();
+    // Byte offsets only line up when lowercasing kept every character's length.
+    let found = (!needle.is_empty() && lower.len() == label.len())
+        .then(|| lower.find(needle))
+        .flatten()
+        .filter(|start| {
+            label.is_char_boundary(*start) && label.is_char_boundary(start + needle.len())
+        });
+
+    match found {
+        Some(start) => {
+            let end = start + needle.len();
+            vec![
+                Span::styled(label[..start].to_string(), base),
+                Span::styled(label[start..end].to_string(), match_style),
+                Span::styled(label[end..].to_string(), base),
+            ]
+        }
+        None => vec![Span::styled(label.to_string(), base)],
+    }
+}
+
+fn render_preview(
     area: Rect,
     frame: &mut ratatui::Frame<'_>,
     preview: &AudioPreview,
     is_paused: bool,
     playback: Option<PlaybackSnapshot>,
 ) {
-    let playback_position = playback
+    let col = column(area, PREVIEW_WIDTH, PREVIEW_HEIGHT);
+    let width = col.width as usize;
+
+    let position = playback
         .as_ref()
         .map(|snapshot| {
             if snapshot.sample_rate > 0.0 {
@@ -127,120 +292,119 @@ fn render_play_preview(
         .unwrap_or(0.0)
         .min(preview.duration.max(0.0));
 
-    let layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(12),
-            Constraint::Length(3),
-            Constraint::Length(4),
-        ])
-        .split(area);
+    let [title, meta, _, wave, _, meters, _, path] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(4),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(col);
 
-    let header = Paragraph::new(vec![Line::from(vec![
-        Span::styled("File: ", Style::default().fg(Color::Yellow)),
-        Span::raw(preview.name.clone()),
-        Span::raw("   "),
-        Span::styled("Format: ", Style::default().fg(Color::Yellow)),
-        Span::raw(preview.format.clone()),
-        Span::raw("   "),
-        Span::styled("Time: ", Style::default().fg(Color::Yellow)),
-        Span::raw(format!(
-            "{} / {}",
-            format_duration(playback_position),
-            format_duration(preview.duration)
+    let status = if is_paused {
+        Span::styled("❚❚ paused", theme::dim())
+    } else {
+        Span::styled("▶ playing", theme::accent())
+    };
+    split_line(
+        frame,
+        title,
+        Line::from(Span::styled(
+            truncate_end(&preview.name, width.saturating_sub(14)),
+            theme::strong().add_modifier(Modifier::BOLD),
         )),
-        Span::raw("   "),
-        Span::styled("Status: ", Style::default().fg(Color::Yellow)),
-        Span::raw(if is_paused { "Paused" } else { "Playing" }),
-    ])])
-    .block(Block::default().borders(Borders::ALL).title("Preview"));
-    frame.render_widget(header, layout[0]);
+        Line::from(status),
+    );
 
-    let waveform_dot_width = layout[1].width as usize * BRAILLE_PIXELS_PER_CELL_X;
-    let waveform_dot_height = layout[1].height as usize * BRAILLE_PIXELS_PER_CELL_Y;
-    let waveform_bucket_count = (waveform_dot_width + WAVEFORM_BAR_GAP_DOTS)
-        / (WAVEFORM_BAR_WIDTH_DOTS + WAVEFORM_BAR_GAP_DOTS);
-    let waveform_levels = resample_levels(&preview.waveform, waveform_bucket_count);
-    let playhead_index = playback
+    let details = format!(
+        "{} · {} · {}",
+        preview.format.to_lowercase(),
+        format_sample_rate(preview.sample_rate),
+        format_channels(preview.channels)
+    );
+    split_line(
+        frame,
+        meta,
+        Line::from(Span::styled(details, theme::dim())),
+        Line::from(vec![
+            Span::styled(format_duration(position), theme::strong()),
+            Span::styled(
+                format!(" / {}", format_duration(preview.duration)),
+                theme::dim(),
+            ),
+        ]),
+    );
+
+    let dot_width = wave.width as usize * BRAILLE_PIXELS_PER_CELL_X;
+    let dot_height = wave.height as usize * BRAILLE_PIXELS_PER_CELL_Y;
+    let bucket_count =
+        (dot_width + WAVEFORM_BAR_GAP_DOTS) / (WAVEFORM_BAR_WIDTH_DOTS + WAVEFORM_BAR_GAP_DOTS);
+    let levels = resample_levels(&preview.waveform, bucket_count);
+    let playhead = playback
         .as_ref()
         .map(|snapshot| {
-            if snapshot.frame_len <= 1 || waveform_bucket_count <= 1 {
+            if snapshot.frame_len <= 1 || bucket_count <= 1 {
                 0
             } else {
-                (((snapshot.pointer.min(snapshot.frame_len.saturating_sub(1))) as f32
-                    / snapshot.frame_len.saturating_sub(1) as f32)
-                    * waveform_bucket_count.saturating_sub(1) as f32)
+                ((snapshot.pointer.min(snapshot.frame_len - 1) as f32
+                    / (snapshot.frame_len - 1) as f32)
+                    * (bucket_count - 1) as f32)
                     .round() as usize
             }
         })
         .unwrap_or(0)
-        .min(waveform_bucket_count.saturating_sub(1));
+        .min(bucket_count.saturating_sub(1));
 
     let waveform = Canvas::default()
         .marker(symbols::Marker::Braille)
-        .block(Block::default().borders(Borders::ALL).title("Waveform"))
-        .x_bounds([0.0, waveform_dot_width.max(1) as f64 - 1.0])
-        .y_bounds([0.0, waveform_dot_height.max(1) as f64 - 1.0])
-        .paint(move |ctx| {
-            draw_waveform(
-                ctx,
-                &waveform_levels,
-                playhead_index,
-                waveform_dot_width,
-                waveform_dot_height,
-            );
-        });
-    frame.render_widget(waveform, layout[1]);
+        .x_bounds([0.0, dot_width.max(1) as f64 - 1.0])
+        .y_bounds([0.0, dot_height.max(1) as f64 - 1.0])
+        .paint(move |ctx| draw_waveform(ctx, &levels, playhead, dot_width, dot_height));
+    frame.render_widget(waveform, wave);
 
-    let meter_source = playback
+    let meter_levels = playback
         .as_ref()
         .map(build_dynamic_meter_levels)
         .unwrap_or_else(|| preview.meters.clone());
-    let meter_block = Block::default().borders(Borders::ALL).title("Meters");
-    let meter_inner = meter_block.inner(layout[2]);
-    frame.render_widget(meter_block, layout[2]);
-    render_preview_meter(meter_inner, frame.buffer_mut(), &meter_source);
+    render_preview_meter(meters, frame.buffer_mut(), &meter_levels);
 
-    let info = Paragraph::new(vec![
-        Line::from(vec![
-            Span::styled("Path: ", Style::default().fg(Color::Yellow)),
-            Span::raw(preview.path.display().to_string()),
-        ]),
-        Line::from(vec![
-            Span::styled("Sample Rate: ", Style::default().fg(Color::Yellow)),
-            Span::raw(format_sample_rate(preview.sample_rate)),
-            Span::raw("   "),
-            Span::styled("Channels: ", Style::default().fg(Color::Yellow)),
-            Span::raw(preview.channels.to_string()),
-        ]),
-    ])
-    .block(Block::default().borders(Borders::ALL).title("Info"))
-    .wrap(Wrap { trim: false });
-    frame.render_widget(info, layout[3]);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_start(&display_dir(&preview.path), width),
+            theme::faint(),
+        )),
+        path,
+    );
 }
 
-fn render_play_preview_error(
+fn render_preview_error(
     area: Rect,
     frame: &mut ratatui::Frame<'_>,
     path: &std::path::Path,
     message: &str,
 ) {
-    let error = Paragraph::new(vec![
-        Line::from(vec![
-            Span::styled("Path: ", Style::default().fg(Color::Yellow)),
-            Span::raw(path.display().to_string()),
-        ]),
-        Line::from(""),
-        Line::from(message.to_string()),
-        Line::from(""),
-        Line::from("Press Esc or Backspace to return to the browser."),
-    ])
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title("Preview Error"),
-    )
-    .wrap(Wrap { trim: false });
-    frame.render_widget(error, area);
+    let col = column(area, PREVIEW_WIDTH, 8);
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+
+    split_line(
+        frame,
+        row(col, 0),
+        Line::from(Span::styled(name, theme::strong())),
+        Line::from(Span::styled("can't play this file", theme::dim())),
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(message.to_string(), theme::error()))
+            .wrap(Wrap { trim: false }),
+        Rect {
+            y: col.y + 2,
+            height: col.height.saturating_sub(2),
+            ..col
+        },
+    );
 }

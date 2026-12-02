@@ -1,6 +1,4 @@
 pub(crate) const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "ogg"];
-pub(crate) const MODE_TITLES: [&str; 3] = ["Play", "Rec", "Settings"];
-pub(crate) const SIDEBAR_WIDTH: u16 = 30;
 pub(crate) const WAVEFORM_CACHE_BUCKETS: usize = 2048;
 pub(crate) const BRAILLE_PIXELS_PER_CELL_X: usize = 2;
 pub(crate) const BRAILLE_PIXELS_PER_CELL_Y: usize = 4;

@@ -1,11 +1,11 @@
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     prelude::{Buffer, Widget},
-    style::{Color, Style},
     text::{Line, Span},
     widgets::canvas::{Context, Line as CanvasLine},
 };
 
+use crate::tui::theme;
 use crate::tui::{
     MeterLevel, PlaybackSnapshot, METER_WINDOW_MS, WAVEFORM_BAR_GAP_DOTS, WAVEFORM_BAR_WIDTH_DOTS,
 };
@@ -223,14 +223,6 @@ pub(crate) fn draw_waveform(
     let playhead_x = ((playhead_index * (WAVEFORM_BAR_WIDTH_DOTS + WAVEFORM_BAR_GAP_DOTS))
         .min(dot_width.saturating_sub(1))) as f64;
 
-    ctx.draw(&CanvasLine {
-        x1: playhead_x,
-        y1: 0.0,
-        x2: playhead_x,
-        y2: dot_height as f64 - 1.0,
-        color: Color::LightCyan,
-    });
-
     for (index, level) in levels.iter().copied().enumerate() {
         let column_start = index * (WAVEFORM_BAR_WIDTH_DOTS + WAVEFORM_BAR_GAP_DOTS);
         if column_start >= dot_width {
@@ -252,10 +244,23 @@ pub(crate) fn draw_waveform(
                 y1: top,
                 x2: x as f64,
                 y2: bottom,
-                color: Color::White,
+                color: if index < playhead_index {
+                    theme::ACCENT
+                } else {
+                    theme::DIM
+                },
             });
         }
     }
+
+    // Drawn last so it wins the braille cells it shares with bars.
+    ctx.draw(&CanvasLine {
+        x1: playhead_x,
+        y1: 0.0,
+        x2: playhead_x,
+        y2: dot_height as f64 - 1.0,
+        color: theme::STRONG,
+    });
 }
 
 fn meter_segment_sizes(peak: f32, width: usize) -> (usize, usize, usize) {
@@ -301,16 +306,12 @@ pub(crate) fn render_preview_meter(area: Rect, buf: &mut Buffer, meters: &[Meter
         let (active, overload, inactive) =
             meter_segment_sizes(meter.peak, meter_area.width as usize);
 
-        Line::from(vec![Span::styled(
-            "▮",
-            Style::default().fg(Color::LightGreen),
-        )])
-        .render(live_area, buf);
+        Line::from(vec![Span::styled("▮", theme::accent())]).render(live_area, buf);
 
         Line::from(vec![
-            Span::styled("▮".repeat(active), Style::default().fg(Color::LightGreen)),
-            Span::styled("▮".repeat(overload), Style::default().fg(Color::Red)),
-            Span::styled("▮".repeat(inactive), Style::default().fg(Color::DarkGray)),
+            Span::styled("▮".repeat(active), theme::accent()),
+            Span::styled("▮".repeat(overload), theme::strong()),
+            Span::styled("▮".repeat(inactive), theme::faint()),
         ])
         .render(meter_area, buf);
         return;
@@ -347,31 +348,19 @@ pub(crate) fn render_preview_meter(area: Rect, buf: &mut Buffer, meters: &[Meter
         meter_segment_sizes(right.peak, right_area.width as usize);
 
     Line::from(vec![
-        Span::styled(
-            "▮".repeat(left_inactive),
-            Style::default().fg(Color::DarkGray),
-        ),
-        Span::styled("▮".repeat(left_overload), Style::default().fg(Color::Red)),
-        Span::styled(
-            "▮".repeat(left_active),
-            Style::default().fg(Color::LightGreen),
-        ),
+        Span::styled("▮".repeat(left_inactive), theme::faint()),
+        Span::styled("▮".repeat(left_overload), theme::strong()),
+        Span::styled("▮".repeat(left_active), theme::accent()),
     ])
     .alignment(Alignment::Right)
     .render(left_area, buf);
 
-    Line::from(Span::styled("▮▮", Style::default().fg(Color::LightGreen))).render(center_area, buf);
+    Line::from(Span::styled("▮▮", theme::accent())).render(center_area, buf);
 
     Line::from(vec![
-        Span::styled(
-            "▮".repeat(right_active),
-            Style::default().fg(Color::LightGreen),
-        ),
-        Span::styled("▮".repeat(right_overload), Style::default().fg(Color::Red)),
-        Span::styled(
-            "▮".repeat(right_inactive),
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::styled("▮".repeat(right_active), theme::accent()),
+        Span::styled("▮".repeat(right_overload), theme::strong()),
+        Span::styled("▮".repeat(right_inactive), theme::faint()),
     ])
     .render(right_area, buf);
 }
