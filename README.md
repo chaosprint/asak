@@ -59,7 +59,3 @@ cargo test --locked
 ```
 
 Build the release binary with `cargo build --release --locked`. The build script writes shell completions to `target/completions` and the man page to `target/man`.
-
-## Contributing
-
-Issues and pull requests are welcome.
