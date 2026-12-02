@@ -6,7 +6,7 @@ use ratatui::{
     widgets::{canvas::Canvas, Paragraph, Wrap},
 };
 
-use super::{body_area, column, row, split_line};
+use super::{body_area, column, row, split_line, WAVEFORM_ROWS};
 use crate::tui::{
     build_dynamic_meter_levels, display_dir, draw_waveform, format_channels, format_duration,
     format_modified, format_sample_rate, format_size, render_preview_meter, resample_levels,
@@ -20,7 +20,7 @@ const BROWSER_HEIGHT: u16 = 30;
 /// Title, gap, search, gap.
 const BROWSER_HEADER_ROWS: u16 = 4;
 const PREVIEW_WIDTH: u16 = 100;
-const PREVIEW_HEIGHT: u16 = 28;
+const PREVIEW_HEIGHT: u16 = 15;
 
 const MARKER_WIDTH: usize = 2;
 const SIZE_WIDTH: usize = 9;
@@ -295,8 +295,8 @@ fn render_preview(
     let [title, meta, _, wave, _, meters, _, path] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Min(4),
+        Constraint::Length(3),
+        Constraint::Length(WAVEFORM_ROWS),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),

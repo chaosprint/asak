@@ -32,6 +32,9 @@ pub(crate) fn render(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
     render_hints(footer_area(area), frame, &hints(app));
 }
 
+/// Rows of braille for the waveforms in Play and Rec (4 dots each).
+const WAVEFORM_ROWS: u16 = 6;
+
 /// Everything above the hint line.
 fn body_area(area: Rect) -> Rect {
     Rect {
@@ -131,9 +134,21 @@ fn hints(app: &App) -> Vec<Hint> {
                 ],
                 (PlayView::PreviewError { .. }, _) => vec![("esc", "back to files")],
             },
-            ActiveTab::Rec if app.recording_session.is_some() => {
-                vec![("enter", "stop"), ("esc", "stop and go home")]
+            ActiveTab::Rec if app.rec_discard_prompt.is_some() => {
+                vec![("←→", "choose"), ("enter", "confirm"), ("esc", "keep")]
             }
+            ActiveTab::Rec if app.recording_session.is_some() => vec![
+                (
+                    "space",
+                    if app.is_recording_paused() {
+                        "resume"
+                    } else {
+                        "pause"
+                    },
+                ),
+                ("enter", "save"),
+                ("esc", "discard"),
+            ],
             ActiveTab::Rec => vec![
                 ("type", "file name"),
                 ("←→", "cursor"),

@@ -9,7 +9,6 @@ use std::{
         Arc,
     },
     thread::JoinHandle,
-    time::Instant,
 };
 
 use crate::tui::{
@@ -151,16 +150,44 @@ pub(crate) struct RecordingSession {
     pub(crate) writer_tx: Sender<RecordingMessage>,
     pub(crate) output_path: PathBuf,
     pub(crate) writer_thread: JoinHandle<Result<()>>,
-    pub(crate) started_at: Instant,
+    /// While set, the input callback drops what the microphone delivers.
+    pub(crate) is_paused: Arc<AtomicBool>,
+    /// Mono frames recorded so far (paused time is not counted).
+    pub(crate) recorded_frames: usize,
     pub(crate) sample_rate: f64,
     pub(crate) channels: usize,
     pub(crate) device_name: String,
     pub(crate) recent_samples: Vec<f32>,
-    pub(crate) session_samples: Vec<f32>,
+}
+
+impl RecordingSession {
+    pub(crate) fn is_paused(&self) -> bool {
+        self.is_paused.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_paused(&self, paused: bool) {
+        self.is_paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub(crate) fn recorded_seconds(&self) -> f64 {
+        self.recorded_frames as f64 / self.sample_rate.max(1.0)
+    }
 }
 
 pub(crate) struct PendingRecordingStop {
     pub(crate) rx: Receiver<Result<PathBuf>>,
+    /// The take is being deleted rather than saved.
+    pub(crate) discard: bool,
+}
+
+/// The "discard this take?" prompt shown over a recording after Esc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiscardPrompt {
+    /// Which choice is highlighted; "keep" is the default, so a stray Enter
+    /// never throws a take away.
+    pub(crate) discard_selected: bool,
+    /// Whether the take was already paused, so going back restores it.
+    pub(crate) was_paused: bool,
 }
 
 pub(crate) struct App {
@@ -183,6 +210,7 @@ pub(crate) struct App {
     pub(crate) rec_cursor_position: usize,
     pub(crate) device_settings: DeviceSettings,
     pub(crate) recording_session: Option<RecordingSession>,
+    pub(crate) rec_discard_prompt: Option<DiscardPrompt>,
     pub(crate) pending_recording_stop: Option<PendingRecordingStop>,
     pub(crate) recording_error: Option<String>,
     pub(crate) last_recording_path: Option<PathBuf>,
@@ -212,6 +240,7 @@ impl App {
             rec_cursor_position,
             device_settings: DeviceSettings::new(),
             recording_session: None,
+            rec_discard_prompt: None,
             pending_recording_stop: None,
             recording_error: None,
             last_recording_path: None,
@@ -523,7 +552,7 @@ impl App {
                 continue;
             }
 
-            session.session_samples.extend_from_slice(&mono);
+            session.recorded_frames += mono.len();
             session.recent_samples.extend_from_slice(&mono);
         }
 
@@ -541,6 +570,11 @@ impl App {
         };
 
         match pending.rx.try_recv() {
+            // A discarded take: stay on the record screen, ready for another.
+            Ok(Ok(_)) if pending.discard => {
+                self.pending_recording_stop = None;
+                self.recording_error = None;
+            }
             Ok(Ok(output_path)) => {
                 self.pending_recording_stop = None;
                 self.recording_error = None;
@@ -580,20 +614,25 @@ impl App {
         }
     }
 
+    /// Stops the take and saves it.
     pub(crate) fn stop_recording(&mut self) {
+        self.finish_recording(false);
+    }
+
+    /// Stops the take and deletes its file.
+    pub(crate) fn discard_recording(&mut self) {
+        self.finish_recording(true);
+    }
+
+    fn finish_recording(&mut self, discard: bool) {
+        self.rec_discard_prompt = None;
         if let Some(session) = self.recording_session.take() {
             let RecordingSession {
                 _stream,
-                rx: _,
                 writer_tx,
                 output_path,
                 writer_thread,
-                started_at: _,
-                sample_rate: _,
-                channels: _,
-                device_name: _,
-                recent_samples: _,
-                session_samples: _,
+                ..
             } = session;
 
             drop(_stream);
@@ -603,6 +642,9 @@ impl App {
             let (result_tx, result_rx) = unbounded();
             std::thread::spawn(move || {
                 let result = match writer_thread.join() {
+                    Ok(Ok(())) if discard => std::fs::remove_file(&output_path)
+                        .map(|()| output_path)
+                        .map_err(Into::into),
                     Ok(Ok(())) => Ok(output_path),
                     Ok(Err(err)) => Err(err),
                     Err(_) => Err(anyhow::anyhow!("Writer thread panicked")),
@@ -610,7 +652,42 @@ impl App {
                 let _ = result_tx.send(result);
             });
 
-            self.pending_recording_stop = Some(PendingRecordingStop { rx: result_rx });
+            self.pending_recording_stop = Some(PendingRecordingStop {
+                rx: result_rx,
+                discard,
+            });
+        }
+    }
+
+    pub(crate) fn is_recording_paused(&self) -> bool {
+        self.recording_session
+            .as_ref()
+            .is_some_and(RecordingSession::is_paused)
+    }
+
+    pub(crate) fn toggle_recording_pause(&mut self) {
+        if let Some(session) = &self.recording_session {
+            session.set_paused(!session.is_paused());
+        }
+    }
+
+    /// Esc while recording: pause and ask before throwing the take away.
+    pub(crate) fn open_discard_prompt(&mut self) {
+        if let Some(session) = &self.recording_session {
+            self.rec_discard_prompt = Some(DiscardPrompt {
+                discard_selected: false,
+                was_paused: session.is_paused(),
+            });
+            session.set_paused(true);
+        }
+    }
+
+    /// Back to the take, paused or recording as it was before Esc.
+    pub(crate) fn close_discard_prompt(&mut self) {
+        if let (Some(prompt), Some(session)) =
+            (self.rec_discard_prompt.take(), &self.recording_session)
+        {
+            session.set_paused(prompt.was_paused);
         }
     }
 
@@ -659,7 +736,26 @@ impl App {
     }
 
     pub(crate) fn handle_rec_key(&mut self, key: KeyCode) {
+        if let Some(prompt) = &mut self.rec_discard_prompt {
+            match key {
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Char('h')
+                | KeyCode::Char('l') => prompt.discard_selected = !prompt.discard_selected,
+                KeyCode::Enter if prompt.discard_selected => self.discard_recording(),
+                KeyCode::Enter | KeyCode::Esc => self.close_discard_prompt(),
+                _ => {}
+            }
+            return;
+        }
+
         match key {
+            KeyCode::Char(' ') if self.recording_session.is_some() => {
+                self.toggle_recording_pause();
+            }
+            KeyCode::Esc if self.recording_session.is_some() => self.open_discard_prompt(),
             KeyCode::Enter if self.recording_session.is_some() => self.stop_recording(),
             KeyCode::Enter => self.start_recording(),
             // The input device can only change before the stream is opened.

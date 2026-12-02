@@ -3,20 +3,20 @@ use ratatui::{
     style::Style,
     symbols,
     text::{Line, Span},
-    widgets::{canvas::Canvas, Paragraph},
+    widgets::{canvas::Canvas, Block, BorderType, Clear, Padding, Paragraph},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{column, row, split_line};
+use super::{column, row, split_line, WAVEFORM_ROWS};
 use crate::tui::{
     build_waveform_cache_mono, char_to_byte_index, display_dir, draw_waveform, format_channels,
     format_duration, format_sample_rate, text_width, theme, truncate_end, truncate_start, App,
-    RecordingSession, BRAILLE_PIXELS_PER_CELL_X, BRAILLE_PIXELS_PER_CELL_Y,
+    DiscardPrompt, RecordingSession, BRAILLE_PIXELS_PER_CELL_X, BRAILLE_PIXELS_PER_CELL_Y,
     RECENT_WAVEFORM_VIEW_SECONDS, WAVEFORM_BAR_GAP_DOTS, WAVEFORM_BAR_WIDTH_DOTS,
 };
 
-const REC_WIDTH: u16 = 100;
-const REC_HEIGHT: u16 = 28;
+const REC_WIDTH: u16 = 72;
+const REC_HEIGHT: u16 = 14;
 const LABEL_WIDTH: usize = 10;
 
 /// True for half of every second; drives the cursor and the recording dot.
@@ -29,7 +29,13 @@ fn blink_on() -> bool {
 
 pub(super) fn render_rec(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
     match &app.recording_session {
-        Some(session) => render_recording(area, frame, session),
+        Some(session) => {
+            // While asking, the waveform steps aside so the card stands alone.
+            render_recording(area, frame, session, app.rec_discard_prompt.is_none());
+            if let Some(prompt) = &app.rec_discard_prompt {
+                render_discard_prompt(area, frame, prompt, session);
+            }
+        }
         None => render_ready(area, frame, app),
     }
 }
@@ -42,14 +48,14 @@ fn field(label: &str, value: String, value_style: Style) -> Line<'static> {
 }
 
 fn render_ready(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
-    let col = column(area, REC_WIDTH.min(72), 14);
+    let col = column(area, REC_WIDTH, REC_HEIGHT);
     let width = col.width as usize;
 
     // Only say something when there is something to say: finishing the last take.
-    let status = if app.pending_recording_stop.is_some() {
-        Line::from(Span::styled("saving…", theme::accent()))
-    } else {
-        Line::default()
+    let status = match &app.pending_recording_stop {
+        Some(pending) if pending.discard => Line::from(Span::styled("discarding…", theme::dim())),
+        Some(_) => Line::from(Span::styled("saving…", theme::accent())),
+        None => Line::default(),
     };
     split_line(
         frame,
@@ -136,30 +142,35 @@ fn render_ready(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
     }
 }
 
-fn render_recording(area: Rect, frame: &mut ratatui::Frame<'_>, session: &RecordingSession) {
+fn render_recording(
+    area: Rect,
+    frame: &mut ratatui::Frame<'_>,
+    session: &RecordingSession,
+    show_monitor: bool,
+) {
     let col = column(area, REC_WIDTH, REC_HEIGHT);
     let width = col.width as usize;
-    let [title, meta, _, monitor, _, timeline_label, timeline] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Min(4),
+    let [title, meta, _, monitor, _, scale] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(3),
+        Constraint::Length(WAVEFORM_ROWS),
+        Constraint::Length(1),
+        Constraint::Length(1),
     ])
     .areas(col);
 
-    let elapsed = format_duration(session.started_at.elapsed().as_secs_f32());
+    let elapsed = format_duration(session.recorded_seconds() as f32);
+    let state = if session.is_paused() {
+        Span::styled("paused  ", theme::dim())
+    } else {
+        Span::styled(if blink_on() { "● " } else { "  " }, theme::accent())
+    };
     split_line(
         frame,
         title,
         Line::from(Span::styled("record", theme::accent_bold())),
-        Line::from(vec![
-            Span::styled(if blink_on() { "● " } else { "  " }, theme::accent()),
-            Span::styled("rec  ", theme::accent()),
-            Span::styled(elapsed.clone(), theme::strong()),
-        ]),
+        Line::from(vec![state, Span::styled(elapsed, theme::strong())]),
     );
 
     let details = format!(
@@ -182,47 +193,100 @@ fn render_recording(area: Rect, frame: &mut ratatui::Frame<'_>, session: &Record
         Line::from(Span::styled(details, theme::dim())),
     );
 
-    // Rolling monitor: the last few seconds, newest audio at the centre line.
+    if !show_monitor {
+        return;
+    }
+
+    // The last few seconds, filling from the left, then scrolling with the
+    // newest audio at the right edge.
     let window_frames =
         ((session.sample_rate * RECENT_WAVEFORM_VIEW_SECONDS).round() as usize).max(1);
     let dot_width = monitor.width as usize * BRAILLE_PIXELS_PER_CELL_X;
     let dot_height = monitor.height as usize * BRAILLE_PIXELS_PER_CELL_Y;
     let bucket_count =
         (dot_width + WAVEFORM_BAR_GAP_DOTS) / (WAVEFORM_BAR_WIDTH_DOTS + WAVEFORM_BAR_GAP_DOTS);
-    let (levels, playhead) =
+    let (levels, head) =
         build_recent_monitor_levels(&session.recent_samples, window_frames, bucket_count);
     frame.render_widget(
         Canvas::default()
             .marker(symbols::Marker::Braille)
             .x_bounds([0.0, dot_width.max(1) as f64 - 1.0])
             .y_bounds([0.0, dot_height.max(1) as f64 - 1.0])
-            .paint(move |ctx| draw_waveform(ctx, &levels, playhead, dot_width, dot_height)),
+            .paint(move |ctx| draw_waveform(ctx, &levels, head, dot_width, dot_height)),
         monitor,
     );
 
-    // Whole take so far, squeezed into one strip.
     split_line(
         frame,
-        timeline_label,
-        Line::from(Span::styled("whole take", theme::faint())),
-        Line::from(Span::styled(format!("00:00 – {elapsed}"), theme::faint())),
-    );
-    let dot_width = timeline.width as usize * BRAILLE_PIXELS_PER_CELL_X;
-    let dot_height = timeline.height as usize * BRAILLE_PIXELS_PER_CELL_Y;
-    let bucket_count =
-        (dot_width + WAVEFORM_BAR_GAP_DOTS) / (WAVEFORM_BAR_WIDTH_DOTS + WAVEFORM_BAR_GAP_DOTS);
-    let levels = build_waveform_cache_mono(&session.session_samples, bucket_count);
-    let playhead = bucket_count.saturating_sub(1);
-    frame.render_widget(
-        Canvas::default()
-            .marker(symbols::Marker::Braille)
-            .x_bounds([0.0, dot_width.max(1) as f64 - 1.0])
-            .y_bounds([0.0, dot_height.max(1) as f64 - 1.0])
-            .paint(move |ctx| draw_waveform(ctx, &levels, playhead, dot_width, dot_height)),
-        timeline,
+        scale,
+        Line::from(Span::styled(
+            format!("−{}s", RECENT_WAVEFORM_VIEW_SECONDS as u32),
+            theme::faint(),
+        )),
+        Line::from(Span::styled("now", theme::faint())),
     );
 }
 
+const PROMPT_WIDTH: u16 = 40;
+const PROMPT_HEIGHT: u16 = 8;
+
+/// A small framed card over the recording: "discard this take?" with
+/// keep / discard, keep highlighted by default.
+fn render_discard_prompt(
+    area: Rect,
+    frame: &mut ratatui::Frame<'_>,
+    prompt: &DiscardPrompt,
+    session: &RecordingSession,
+) {
+    let width = PROMPT_WIDTH.min(area.width);
+    let height = PROMPT_HEIGHT.min(area.height);
+    let card = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::faint())
+        .padding(Padding::new(2, 2, 1, 0));
+    let inner = block.inner(card);
+    frame.render_widget(Clear, card);
+    frame.render_widget(block, card);
+
+    let choice = |label: &'static str, selected: bool| -> [Span<'static>; 2] {
+        if selected {
+            [
+                Span::styled("▸ ", theme::accent()),
+                Span::styled(label, theme::accent_bold()),
+            ]
+        } else {
+            [Span::raw("  "), Span::styled(label, theme::text())]
+        }
+    };
+    let mut choices = Vec::new();
+    choices.extend(choice("keep", !prompt.discard_selected));
+    choices.push(Span::raw("      "));
+    choices.extend(choice("discard", prompt.discard_selected));
+
+    let length = format_duration(session.recorded_seconds() as f32);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled("discard this take?", theme::strong())),
+            Line::from(Span::styled(
+                format!("{length} will be deleted"),
+                theme::dim(),
+            )),
+            Line::default(),
+            Line::from(choices),
+        ]),
+        inner,
+    );
+}
+
+/// Levels for the most recent `window_frames` samples spread over
+/// `bucket_count` bars, and the index just past the newest bar.
 fn build_recent_monitor_levels(
     samples: &[f32],
     window_frames: usize,
@@ -232,27 +296,16 @@ fn build_recent_monitor_levels(
         return (Vec::new(), 0);
     }
 
-    let playhead_index = bucket_count / 2;
-    if samples.is_empty() {
-        return (vec![0.0; bucket_count], playhead_index);
+    let visible = &samples[samples.len().saturating_sub(window_frames)..];
+    if visible.is_empty() {
+        return (vec![0.0; bucket_count], 0);
     }
 
-    let history_frames = (window_frames / 2).max(1);
-    let history_bucket_count = (playhead_index + 1).max(1);
-    let visible_samples = if samples.len() > history_frames {
-        &samples[samples.len() - history_frames..]
-    } else {
-        samples
-    };
+    let filled = ((visible.len() as f64 / window_frames.max(1) as f64) * bucket_count as f64).ceil()
+        as usize;
+    let filled = filled.clamp(1, bucket_count);
 
-    let filled_bucket_count = (((visible_samples.len().min(history_frames)) as f32
-        / history_frames as f32)
-        * history_bucket_count as f32)
-        .ceil() as usize;
-    let filled_bucket_count = filled_bucket_count.clamp(1, history_bucket_count);
-
-    let active_levels = build_waveform_cache_mono(visible_samples, filled_bucket_count);
-    let mut levels = vec![0.0; bucket_count];
-    levels[..filled_bucket_count].copy_from_slice(&active_levels);
-    (levels, playhead_index)
+    let mut levels = build_waveform_cache_mono(visible, filled);
+    levels.resize(bucket_count, 0.0);
+    (levels, filled)
 }

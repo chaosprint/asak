@@ -8,7 +8,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Weak,
 };
-use std::time::Instant;
 
 use crate::tui::{
     default_recording_name, AudioPreview, PlaybackSession, RecordingMessage, RecordingSession,
@@ -143,6 +142,7 @@ pub(crate) fn start_recording_session(
     let (ui_tx, rx) = unbounded();
     let (writer_tx, writer_rx) = unbounded();
     let err_fn = |err| eprintln!("recording stream error: {err}");
+    let is_paused = Arc::new(AtomicBool::new(false));
 
     let writer_spec = WavSpec {
         channels: channels as u16,
@@ -177,6 +177,7 @@ pub(crate) fn start_recording_session(
             &config.into(),
             ui_tx.clone(),
             writer_tx.clone(),
+            is_paused.clone(),
             |sample| sample,
             err_fn,
         )?,
@@ -185,6 +186,7 @@ pub(crate) fn start_recording_session(
             &config.into(),
             ui_tx.clone(),
             writer_tx.clone(),
+            is_paused.clone(),
             |sample| sample as f32 / i8::MAX as f32,
             err_fn,
         )?,
@@ -193,6 +195,7 @@ pub(crate) fn start_recording_session(
             &config.into(),
             ui_tx.clone(),
             writer_tx.clone(),
+            is_paused.clone(),
             |sample| sample as f32 / i16::MAX as f32,
             err_fn,
         )?,
@@ -201,6 +204,7 @@ pub(crate) fn start_recording_session(
             &config.into(),
             ui_tx.clone(),
             writer_tx.clone(),
+            is_paused.clone(),
             |sample| sample as f32 / i32::MAX as f32,
             err_fn,
         )?,
@@ -209,6 +213,7 @@ pub(crate) fn start_recording_session(
             &config.into(),
             ui_tx.clone(),
             writer_tx.clone(),
+            is_paused.clone(),
             |sample| (sample as f32 / u16::MAX as f32) * 2.0 - 1.0,
             err_fn,
         )?,
@@ -217,6 +222,7 @@ pub(crate) fn start_recording_session(
             &config.into(),
             ui_tx,
             writer_tx.clone(),
+            is_paused.clone(),
             |sample| (sample as f32 / u32::MAX as f32) * 2.0 - 1.0,
             err_fn,
         )?,
@@ -231,12 +237,12 @@ pub(crate) fn start_recording_session(
         writer_tx,
         output_path,
         writer_thread,
-        started_at: Instant::now(),
+        is_paused,
+        recorded_frames: 0,
         sample_rate,
         channels,
         device_name,
         recent_samples: Vec::new(),
-        session_samples: Vec::new(),
     })
 }
 
@@ -296,6 +302,7 @@ fn build_input_stream<T, F>(
     config: &cpal::StreamConfig,
     ui_tx: Sender<Vec<f32>>,
     writer_tx: Sender<RecordingMessage>,
+    is_paused: Arc<AtomicBool>,
     convert: F,
     err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream>
@@ -306,6 +313,10 @@ where
     Ok(device.build_input_stream(
         config,
         move |input: &[T], _: &cpal::InputCallbackInfo| {
+            // Paused: the microphone keeps running, its audio is dropped.
+            if is_paused.load(Ordering::Relaxed) {
+                return;
+            }
             let chunk = input.iter().copied().map(convert).collect::<Vec<_>>();
             let _ = ui_tx.send(chunk.clone());
             let _ = writer_tx.send(RecordingMessage::Samples(chunk));
