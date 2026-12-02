@@ -2,6 +2,9 @@
 
 `asak` is a keyboard-driven audio tool for the terminal. Open a file to follow its waveform during playback, or record a WAV take from your microphone.
 
+<img width="912" height="740" alt="SCR-20261202-uotv" src="https://github.com/user-attachments/assets/44a5e48d-d580-4253-b3ce-7b80dd38429f" />
+
+
 ## Install
 
 To build with Cargo on Debian or Ubuntu, install the audio development packages first. The default build includes JACK support.
