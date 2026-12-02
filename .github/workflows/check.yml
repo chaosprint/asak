@@ -77,6 +77,8 @@ jobs:
           components: clippy
       - name: Run clippy
         run: cargo clippy --all --all-features
+      - name: Run tests
+        run: cargo test --locked
   rustfmt-check:
     runs-on: ubuntu-latest
     steps:

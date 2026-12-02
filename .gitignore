@@ -1,5 +1,5 @@
 /target
 .idea
-
+.claude
 # Recordings made while trying the app (root only; assets/ stays tracked)
 /*.wav
