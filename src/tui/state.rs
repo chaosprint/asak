@@ -13,12 +13,38 @@ use std::{
 
 use crate::tui::{
     audio::{
-        load_audio_preview, load_browser_entries, start_playback, start_recording_session,
-        OwnedStream,
+        input_caps, load_audio_preview, load_browser_entries, start_playback,
+        start_recording_session, OwnedStream,
     },
     char_to_byte_index, default_recording_cursor, default_recording_name, downmix_interleaved,
-    DeviceSettings, RECENT_WAVEFORM_VIEW_SECONDS,
+    DeviceSettings, InputCaps, RecMeter, RecordOptions, WavDepth, RECENT_WAVEFORM_VIEW_SECONDS,
 };
+
+/// The rows of the record screen, top to bottom; ↑↓ moves between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecField {
+    Name,
+    Input,
+    SampleRate,
+    BitDepth,
+}
+
+impl RecField {
+    const ALL: [Self; 4] = [Self::Name, Self::Input, Self::SampleRate, Self::BitDepth];
+
+    fn step(self, forward: bool) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|field| *field == self)
+            .unwrap_or(0);
+        let next = if forward {
+            (index + 1).min(Self::ALL.len() - 1)
+        } else {
+            index.saturating_sub(1)
+        };
+        Self::ALL[next]
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActiveTab {
@@ -158,6 +184,10 @@ pub(crate) struct RecordingSession {
     pub(crate) channels: usize,
     pub(crate) device_name: String,
     pub(crate) recent_samples: Vec<f32>,
+    pub(crate) wav_depth: WavDepth,
+    /// Per-channel input levels; the waveform above is a mono mix, which
+    /// could hide one channel clipping.
+    pub(crate) meter: RecMeter,
 }
 
 impl RecordingSession {
@@ -208,6 +238,10 @@ pub(crate) struct App {
     pub(crate) playback_session: Option<PlaybackSession>,
     pub(crate) rec_file_name: String,
     pub(crate) rec_cursor_position: usize,
+    pub(crate) rec_focus: RecField,
+    pub(crate) rec_options: RecordOptions,
+    /// What the selected input can record; None without a usable device.
+    pub(crate) rec_caps: Option<InputCaps>,
     pub(crate) device_settings: DeviceSettings,
     pub(crate) recording_session: Option<RecordingSession>,
     pub(crate) rec_discard_prompt: Option<DiscardPrompt>,
@@ -218,6 +252,7 @@ pub(crate) struct App {
 
 impl App {
     pub(crate) fn new() -> Self {
+        let rec_options = RecordOptions::default();
         let rec_file_name = default_recording_name();
         let rec_cursor_position = default_recording_cursor(&rec_file_name);
         let play_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -238,6 +273,9 @@ impl App {
             playback_session: None,
             rec_file_name,
             rec_cursor_position,
+            rec_focus: RecField::Name,
+            rec_options,
+            rec_caps: None,
             device_settings: DeviceSettings::new(),
             recording_session: None,
             rec_discard_prompt: None,
@@ -246,6 +284,7 @@ impl App {
             last_recording_path: None,
         };
         app.apply_play_filter(None);
+        app.refresh_rec_caps();
         app
     }
 
@@ -263,6 +302,11 @@ impl App {
             && self.rec_file_name.is_empty()
         {
             self.reset_recording_name();
+        }
+        if self.active_tab == ActiveTab::Rec && self.recording_session.is_none() {
+            // The input may have been changed in Settings since.
+            self.refresh_rec_caps();
+            self.rec_focus = RecField::Name;
         }
         if self.active_tab == ActiveTab::Play && self.is_in_play_browser() {
             self.play_focus = PlayFocus::Filter;
@@ -423,29 +467,46 @@ impl App {
         match entry.kind {
             BrowserEntryKind::Parent => self.go_to_parent_directory(),
             BrowserEntryKind::Directory => self.enter_child_directory(entry.path),
-            BrowserEntryKind::AudioFile => {
-                self.stop_playback();
-                self.play_view = match load_audio_preview(&entry.path) {
-                    Ok(preview) => {
-                        match start_playback(&preview, self.device_settings.selected_output_name())
-                        {
-                            Ok(session) => {
-                                self.playback_session = Some(session);
-                                PlayView::Preview(preview)
-                            }
-                            Err(err) => PlayView::PreviewError {
-                                path: entry.path,
-                                message: err.to_string(),
-                            },
-                        }
-                    }
-                    Err(err) => PlayView::PreviewError {
+            BrowserEntryKind::AudioFile => match load_audio_preview(&entry.path) {
+                Ok(preview) => self.play_preview(preview),
+                Err(err) => {
+                    self.stop_playback();
+                    self.play_view = PlayView::PreviewError {
                         path: entry.path,
                         message: err.to_string(),
-                    },
-                };
-            }
+                    };
+                }
+            },
         }
+    }
+
+    /// Opens a file given on the command line: the Play screen starts on it,
+    /// and Esc leads to the file list of its folder with the file selected.
+    pub(crate) fn open_preview(&mut self, preview: AudioPreview) {
+        self.sync_play_browser_to_path(&preview.path);
+        self.active_tab = ActiveTab::Play;
+        self.navigation_level = NavigationLevel::TabContent;
+        self.play_focus = if self.play_visible.is_empty() {
+            PlayFocus::Filter
+        } else {
+            PlayFocus::List
+        };
+        self.play_preview(preview);
+    }
+
+    fn play_preview(&mut self, preview: AudioPreview) {
+        self.stop_playback();
+        self.play_view = match start_playback(&preview, self.device_settings.selected_output_name())
+        {
+            Ok(session) => {
+                self.playback_session = Some(session);
+                PlayView::Preview(preview)
+            }
+            Err(err) => PlayView::PreviewError {
+                path: preview.path,
+                message: err.to_string(),
+            },
+        };
     }
 
     /// Enters a sub folder with an empty, focused search box, remembering this
@@ -546,7 +607,13 @@ impl App {
             return;
         };
 
-        while let Ok(chunk) = session.rx.try_recv() {
+        let chunks = session.rx.try_iter().collect::<Vec<_>>();
+        session.meter.update(
+            chunks.iter().map(Vec::as_slice),
+            session.channels,
+            std::time::Instant::now(),
+        );
+        for chunk in chunks {
             let mono = downmix_interleaved(&chunk, session.channels);
             if mono.is_empty() {
                 continue;
@@ -608,6 +675,7 @@ impl App {
         match start_recording_session(
             &self.rec_file_name,
             self.device_settings.selected_input_name(),
+            &self.rec_options,
         ) {
             Ok(session) => self.recording_session = Some(session),
             Err(err) => self.recording_error = Some(err.to_string()),
@@ -691,6 +759,35 @@ impl App {
         }
     }
 
+    /// Reads what the selected input can record and fits the choices to it.
+    pub(crate) fn refresh_rec_caps(&mut self) {
+        self.rec_caps = input_caps(self.device_settings.selected_input_name()).ok();
+        if let Some(caps) = &self.rec_caps {
+            self.rec_options.fit(caps);
+        }
+    }
+
+    /// ←→ on a record option row.
+    fn change_rec_option(&mut self, forward: bool) {
+        match self.rec_focus {
+            RecField::Name => {}
+            RecField::Input => {
+                if forward {
+                    self.device_settings.next_input_device();
+                } else {
+                    self.device_settings.previous_input_device();
+                }
+                self.refresh_rec_caps();
+            }
+            RecField::SampleRate => {
+                if let Some(caps) = &self.rec_caps {
+                    self.rec_options.cycle_rate(caps, forward);
+                }
+            }
+            RecField::BitDepth => self.rec_options.cycle_depth(forward),
+        }
+    }
+
     pub(crate) fn reset_recording_name(&mut self) {
         self.rec_file_name = default_recording_name();
         self.rec_cursor_position = default_recording_cursor(&self.rec_file_name);
@@ -758,15 +855,25 @@ impl App {
             KeyCode::Esc if self.recording_session.is_some() => self.open_discard_prompt(),
             KeyCode::Enter if self.recording_session.is_some() => self.stop_recording(),
             KeyCode::Enter => self.start_recording(),
-            // The input device can only change before the stream is opened.
-            KeyCode::Up if self.recording_session.is_none() => {
-                self.device_settings.previous_input_device();
+            _ if self.recording_session.is_some() => {}
+            // Before a take: ↑↓ picks a row, ←→ moves the cursor in the name
+            // or changes the option; typing always edits the name.
+            KeyCode::Up | KeyCode::BackTab => self.rec_focus = self.rec_focus.step(false),
+            KeyCode::Down | KeyCode::Tab => self.rec_focus = self.rec_focus.step(true),
+            KeyCode::Left if self.rec_focus == RecField::Name => self.move_rec_cursor_left(),
+            KeyCode::Right if self.rec_focus == RecField::Name => self.move_rec_cursor_right(),
+            KeyCode::Left => self.change_rec_option(false),
+            KeyCode::Right => self.change_rec_option(true),
+            KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Backspace
+            | KeyCode::Delete
+            | KeyCode::Char(_)
+                if self.rec_focus != RecField::Name =>
+            {
+                self.rec_focus = RecField::Name;
+                self.handle_rec_key(key);
             }
-            KeyCode::Down if self.recording_session.is_none() => {
-                self.device_settings.next_input_device();
-            }
-            KeyCode::Left if self.recording_session.is_none() => self.move_rec_cursor_left(),
-            KeyCode::Right if self.recording_session.is_none() => self.move_rec_cursor_right(),
             KeyCode::Home if self.recording_session.is_none() => self.rec_cursor_position = 0,
             KeyCode::End if self.recording_session.is_none() => {
                 self.rec_cursor_position = self.rec_name_len();
@@ -853,6 +960,39 @@ mod tests {
         app.active_tab = ActiveTab::Play;
         app.enter_active_tab();
         app
+    }
+
+    #[test]
+    fn file_from_command_line_opens_in_play_and_esc_lists_its_folder() {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let mut app = App::new();
+        app.open_preview(load_audio_preview(&assets.join("melody.ogg")).unwrap());
+
+        // Playing, or an error screen without an output device: either way the
+        // file is open on the Play screen.
+        assert_eq!(app.active_tab, ActiveTab::Play);
+        assert_eq!(app.navigation_level, NavigationLevel::TabContent);
+        assert!(app.is_in_play_preview());
+        assert_eq!(app.play_dir, assets);
+
+        app.leave_preview();
+        assert!(app.is_in_play_browser());
+        assert_eq!(app.play_focus, PlayFocus::List);
+        assert_eq!(selected_name(&app), "melody.ogg");
+    }
+
+    #[test]
+    fn decodes_a_file_without_an_extension() {
+        let root = temp_root("no-extension");
+        let path = root.join("melody");
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        std::fs::copy(assets.join("melody.wav"), &path).unwrap();
+
+        let preview = load_audio_preview(&path).unwrap();
+        assert_eq!(preview.channels, 2);
+        assert!(preview.duration > 0.0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -961,18 +1101,47 @@ mod tests {
     }
 
     #[test]
-    fn up_down_switch_input_device_before_recording() {
+    fn down_reaches_the_input_row_and_left_right_switch_device() {
         let mut app = App::new();
         app.device_settings.input_devices = vec!["mic".into(), "interface".into(), "usb".into()];
         app.device_settings.selected_input = 0;
         let name_before = app.rec_file_name.clone();
 
         app.handle_rec_key(KeyCode::Down);
+        assert_eq!(app.rec_focus, RecField::Input);
+        app.handle_rec_key(KeyCode::Right);
         assert_eq!(app.device_settings.selected_input_name(), Some("interface"));
-        app.handle_rec_key(KeyCode::Up);
-        app.handle_rec_key(KeyCode::Up);
+        app.handle_rec_key(KeyCode::Left);
+        app.handle_rec_key(KeyCode::Left);
         assert_eq!(app.device_settings.selected_input_name(), Some("usb"));
         // Switching the device leaves the file name alone.
         assert_eq!(app.rec_file_name, name_before);
+
+        // Typing goes back to the name.
+        app.handle_rec_key(KeyCode::Char('x'));
+        assert_eq!(app.rec_focus, RecField::Name);
+        assert_ne!(app.rec_file_name, name_before);
+    }
+
+    #[test]
+    fn left_right_change_rate_and_bit_depth() {
+        let mut app = App::new();
+        app.rec_caps = Some(InputCaps {
+            rates: vec![44_100, 48_000],
+            default_rate: 44_100,
+            channels: 1,
+        });
+        app.rec_options = RecordOptions::default();
+        app.rec_options.fit(app.rec_caps.as_ref().unwrap());
+
+        app.rec_focus = RecField::SampleRate;
+        app.handle_rec_key(KeyCode::Right);
+        assert_eq!(app.rec_options.sample_rate, Some(48_000));
+        app.handle_rec_key(KeyCode::Down);
+        app.handle_rec_key(KeyCode::Right);
+        assert_eq!(app.rec_options.wav_depth, WavDepth::Float32);
+        // The last row stays put.
+        app.handle_rec_key(KeyCode::Down);
+        assert_eq!(app.rec_focus, RecField::BitDepth);
     }
 }

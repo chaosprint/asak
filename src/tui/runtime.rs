@@ -6,10 +6,16 @@ use ratatui::{
 };
 use std::{io::Stdout, time::Duration};
 
-use crate::tui::{render, ActiveTab, App, NavigationLevel, PlayFocus};
+use crate::tui::{render, ActiveTab, App, AudioPreview, NavigationLevel, PlayFocus};
 
-pub(crate) fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
+pub(crate) fn run_app(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    preview: Option<AudioPreview>,
+) -> Result<()> {
     let mut app = App::new();
+    if let Some(preview) = preview {
+        app.open_preview(preview);
+    }
 
     loop {
         app.poll_recording_stop();

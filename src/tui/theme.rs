@@ -1,4 +1,5 @@
-//! Palette: a grey scale plus one surf-blue accent.
+//! Palette: a grey scale plus one surf-blue accent, and red kept for the
+//! clip light alone.
 //!
 //! 256-colour indexes are used instead of true colour so the palette looks the
 //! same in terminals without 24-bit support (e.g. macOS Terminal).
@@ -15,6 +16,8 @@ pub(crate) const DIM: Color = Color::Indexed(244);
 pub(crate) const FAINT: Color = Color::Indexed(238);
 /// Surf blue (#87d7ff): selection, focus, played audio.
 pub(crate) const ACCENT: Color = Color::Indexed(117);
+/// Coral red (#ff5f5f): an input that clipped. Used for nothing else.
+pub(crate) const CLIP: Color = Color::Indexed(203);
 /// Text drawn on an accent background (the text cursor).
 pub(crate) const ON_ACCENT: Color = Color::Indexed(234);
 
@@ -41,6 +44,10 @@ pub(crate) fn accent() -> Style {
 /// Screen titles and the selected row.
 pub(crate) fn accent_bold() -> Style {
     accent().add_modifier(Modifier::BOLD)
+}
+
+pub(crate) fn clip() -> Style {
+    Style::default().fg(CLIP)
 }
 
 pub(crate) fn cursor() -> Style {

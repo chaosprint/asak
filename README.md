@@ -39,7 +39,15 @@ cargo install --locked --path .
 
 ## Play a file
 
-Open a terminal in the folder containing the audio file you want to play. Run `asak` and press `Enter` on **play**. The search box has focus. Type part of the filename to filter the current folder. The browser recognizes WAV, MP3 and Ogg files.
+To play a file you already know, pass it to `asak`:
+
+```sh
+asak take.wav
+```
+
+Playback starts at once. Press `Esc` to stop and go to the file's folder, with the file highlighted. Press `q` to quit.
+
+To browse instead, open a terminal in the folder containing the audio file you want to play. Run `asak` and press `Enter` on **play**. The search box has focus. Type part of the filename to filter the current folder. The browser recognizes WAV, MP3, Ogg, FLAC, M4A (AAC or ALAC), AIFF and CAF files.
 
 Press `↓` to move into the results. Use the arrow keys to highlight your file, then press `Enter` to play it.
 
@@ -49,9 +57,17 @@ From the list, press `/` to edit the search. Press `Backspace` in the list to go
 
 ## Record a take
 
-Choose **record** from the home menu. The filename defaults to a timestamp ending in `.wav`. Edit it if needed. Use the up or down arrow to choose an input device before pressing `Enter` to start.
+Choose **record** from the home menu. The filename defaults to a timestamp ending in `.wav`. Edit it if needed.
 
-The monitor shows the last five seconds of recorded audio. Press `Space` to pause, then press it again to resume. Paused time is left out of the take.
+Below the name are the options for the take. Press the down arrow to move through them and the left or right arrow to change one:
+
+- **input**: the device to record from.
+- **sample rate**: only the rates the device supports are listed.
+- **bit depth**: 16-bit, 24-bit or 32-bit float.
+
+The **size** line shows about how much disk space one minute takes with these settings. Press `Enter` from any row to start.
+
+The monitor shows the last five seconds of recorded audio. Below it, the level meter shows the input peak: a mono input fills from left to right, and a stereo input grows outwards from the middle. When a channel reaches full scale its bar turns red and the **clip** light stays on for two seconds. Press `Space` to pause, then press it again to resume. Paused time is left out of the take.
 
 Press `Enter` to save. By default, the 32-bit floating-point WAV goes into the directory where you launched `asak`. After saving, the app returns home. Open **play** to find the take in its folder.
 

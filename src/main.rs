@@ -7,6 +7,6 @@ mod tui;
 use cli::Cli;
 
 fn main() -> Result<()> {
-    let _cli = Cli::parse();
-    tui::run()
+    let cli = Cli::parse();
+    tui::run(cli.file)
 }

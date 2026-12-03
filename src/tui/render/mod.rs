@@ -12,7 +12,7 @@ use ratatui::{
     widgets::Paragraph,
 };
 
-use crate::tui::{theme, ActiveTab, App, NavigationLevel, PlayFocus, PlayView};
+use crate::tui::{theme, ActiveTab, App, NavigationLevel, PlayFocus, PlayView, RecField};
 
 pub(crate) use play::play_list_rows;
 
@@ -149,10 +149,16 @@ fn hints(app: &App) -> Vec<Hint> {
                 ("enter", "save"),
                 ("esc", "discard"),
             ],
-            ActiveTab::Rec => vec![
+            ActiveTab::Rec if app.rec_focus == RecField::Name => vec![
                 ("type", "file name"),
                 ("←→", "cursor"),
-                ("↑↓", "input device"),
+                ("↓", "options"),
+                ("enter", "record"),
+                ("esc", "home"),
+            ],
+            ActiveTab::Rec => vec![
+                ("↑↓", "move"),
+                ("←→", "change"),
                 ("enter", "record"),
                 ("esc", "home"),
             ],

@@ -1,23 +1,26 @@
 use ratatui::{
-    layout::{Constraint, Layout, Rect},
+    layout::{Alignment, Constraint, Layout, Rect},
     style::Style,
     symbols,
     text::{Line, Span},
     widgets::{canvas::Canvas, Block, BorderType, Clear, Padding, Paragraph},
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use super::{column, row, split_line, WAVEFORM_ROWS};
 use crate::tui::{
     build_waveform_cache_mono, char_to_byte_index, display_dir, draw_waveform, format_channels,
-    format_duration, format_sample_rate, text_width, theme, truncate_end, truncate_start, App,
-    DiscardPrompt, RecordingSession, BRAILLE_PIXELS_PER_CELL_X, BRAILLE_PIXELS_PER_CELL_Y,
-    RECENT_WAVEFORM_VIEW_SECONDS, WAVEFORM_BAR_GAP_DOTS, WAVEFORM_BAR_WIDTH_DOTS,
+    format_duration, format_sample_rate, render_rec_meter, text_width, theme, truncate_end,
+    truncate_start, App, DiscardPrompt, RecField, RecordingSession, BRAILLE_PIXELS_PER_CELL_X,
+    BRAILLE_PIXELS_PER_CELL_Y, RECENT_WAVEFORM_VIEW_SECONDS, WAVEFORM_BAR_GAP_DOTS,
+    WAVEFORM_BAR_WIDTH_DOTS,
 };
 
 const REC_WIDTH: u16 = 72;
 const REC_HEIGHT: u16 = 14;
-const LABEL_WIDTH: usize = 10;
+/// While recording: header, waveform, time scale and level meter.
+const RECORDING_HEIGHT: u16 = 16;
+const LABEL_WIDTH: usize = 13;
 
 /// True for half of every second; drives the cursor and the recording dot.
 fn blink_on() -> bool {
@@ -50,6 +53,7 @@ fn field(label: &str, value: String, value_style: Style) -> Line<'static> {
 fn render_ready(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
     let col = column(area, REC_WIDTH, REC_HEIGHT);
     let width = col.width as usize;
+    let focus = app.rec_focus;
 
     // Only say something when there is something to say: finishing the last take.
     let status = match &app.pending_recording_stop {
@@ -64,12 +68,13 @@ fn render_ready(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
         status,
     );
 
+    let name_focused = focus == RecField::Name;
     frame.render_widget(
-        Paragraph::new(Span::styled("file name", theme::dim())),
+        Paragraph::new(Span::styled("file name", label_style(name_focused))),
         row(col, 2),
     );
 
-    // The file name with a blinking block cursor, then an accent underline.
+    // The file name, with a blinking block cursor while it has focus.
     let name = &app.rec_file_name;
     let cursor_byte = char_to_byte_index(name, app.rec_cursor_position);
     let next_char = name[cursor_byte..].chars().next();
@@ -77,14 +82,21 @@ fn render_ready(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
     let under_cursor = next_char
         .map(String::from)
         .unwrap_or_else(|| " ".to_string());
-    let cursor_style = if blink_on() {
+    let cursor_style = if name_focused && blink_on() {
         theme::cursor()
     } else {
         theme::strong()
     };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("› ", theme::accent()),
+            Span::styled(
+                "› ",
+                if name_focused {
+                    theme::accent()
+                } else {
+                    theme::faint()
+                },
+            ),
             Span::styled(name[..cursor_byte].to_string(), theme::strong()),
             Span::styled(under_cursor, cursor_style),
             Span::styled(name[after_start..].to_string(), theme::strong()),
@@ -92,33 +104,74 @@ fn render_ready(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
         row(col, 3),
     );
 
-    // Input device, switchable with ↑↓ before recording starts.
     let settings = &app.device_settings;
+    let options = &app.rec_options;
+    let caps = app.rec_caps.as_ref();
+    let value_width = width.saturating_sub(LABEL_WIDTH + 12);
+
     let device_count = settings.input_devices.len();
-    let switcher = if device_count > 1 {
-        Line::from(vec![
-            Span::styled("↑↓  ", theme::faint()),
-            Span::styled(
-                format!("{} / {device_count}", settings.selected_input + 1),
-                theme::dim(),
-            ),
-        ])
+    let position = if device_count > 1 {
+        format!("{} / {device_count}", settings.selected_input + 1)
     } else {
-        Line::default()
+        String::new()
     };
     let device = settings.selected_input_name().unwrap_or("no input device");
-    split_line(
+    option_row(
         frame,
         row(col, 5),
-        field(
-            "input",
-            truncate_end(device, width.saturating_sub(LABEL_WIDTH + 12)),
-            theme::strong(),
-        ),
-        switcher,
+        "input",
+        truncate_end(device, value_width),
+        focus == RecField::Input,
+        device_count > 1,
+        position,
     );
 
-    let mut next = 7;
+    option_row(
+        frame,
+        row(col, 6),
+        "sample rate",
+        options
+            .sample_rate
+            .map(|rate| format_sample_rate(rate as f64))
+            .unwrap_or_else(|| "—".to_string()),
+        focus == RecField::SampleRate,
+        caps.is_some_and(|caps| caps.rates.len() > 1),
+        String::new(),
+    );
+
+    option_row(
+        frame,
+        row(col, 7),
+        "bit depth",
+        options.wav_depth.label().to_string(),
+        focus == RecField::BitDepth,
+        true,
+        String::new(),
+    );
+
+    // What a minute of this costs on disk, and the sum behind it.
+    if let Some(caps) = caps {
+        if let Some((size, how)) = options.minute_size_label(caps.channels) {
+            let channels = format_channels(caps.channels);
+            let left = format!("{size} · {channels}");
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(format!("{:<LABEL_WIDTH$}", "size"), theme::dim()),
+                    Span::styled(left.clone(), theme::text()),
+                ])),
+                row(col, 9),
+            );
+            let room = width.saturating_sub(LABEL_WIDTH + text_width(&left) + 2);
+            if text_width(&how) <= room {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(how, theme::faint())).alignment(Alignment::Right),
+                    row(col, 9),
+                );
+            }
+        }
+    }
+
+    let mut next = 11;
     if let Some(path) = &app.last_recording_path {
         frame.render_widget(
             Paragraph::new(field(
@@ -142,19 +195,60 @@ fn render_ready(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
     }
 }
 
+fn label_style(focused: bool) -> Style {
+    if focused {
+        theme::accent()
+    } else {
+        theme::dim()
+    }
+}
+
+/// "label   value" with ‹ › round the value while it has focus and can
+/// change, and `note` on the right.
+fn option_row(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    label: &str,
+    value: String,
+    focused: bool,
+    changeable: bool,
+    note: String,
+) {
+    let arrows = focused && changeable;
+    let mut spans = vec![Span::styled(
+        format!("{label:<LABEL_WIDTH$}"),
+        label_style(focused),
+    )];
+    if arrows {
+        spans.push(Span::styled("‹ ", theme::accent()));
+    }
+    spans.push(Span::styled(value, theme::strong()));
+    if arrows {
+        spans.push(Span::styled(" ›", theme::accent()));
+    }
+    split_line(
+        frame,
+        area,
+        Line::from(spans),
+        Line::from(Span::styled(note, theme::dim())),
+    );
+}
+
 fn render_recording(
     area: Rect,
     frame: &mut ratatui::Frame<'_>,
     session: &RecordingSession,
     show_monitor: bool,
 ) {
-    let col = column(area, REC_WIDTH, REC_HEIGHT);
+    let col = column(area, REC_WIDTH, RECORDING_HEIGHT);
     let width = col.width as usize;
-    let [title, meta, _, monitor, _, scale] = Layout::vertical([
+    let [title, meta, _, monitor, _, scale, _, meter] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(3),
         Constraint::Length(WAVEFORM_ROWS),
+        Constraint::Length(1),
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
@@ -166,31 +260,48 @@ fn render_recording(
     } else {
         Span::styled(if blink_on() { "● " } else { "  " }, theme::accent())
     };
+    let status = Line::from(vec![state, Span::styled(elapsed, theme::strong())]);
+    // The file name sits centred between the title and the clock, kept
+    // clear of both on either side so it stays centred.
+    let side = text_width("record").max(status.width()) + 2;
+    let file_name = session
+        .output_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
     split_line(
         frame,
         title,
         Line::from(Span::styled("record", theme::accent_bold())),
-        Line::from(vec![state, Span::styled(elapsed, theme::strong())]),
+        status,
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_start(&file_name, width.saturating_sub(side * 2)),
+            theme::text(),
+        ))
+        .alignment(Alignment::Center),
+        title,
     );
 
-    let details = format!(
-        "{} · {} · {}",
-        session.device_name,
+    // The whole second row is the device; its name gives way first, so the
+    // rate, channels and bit depth always show in full.
+    let suffix = format!(
+        " · {} · {} · {}",
         format_sample_rate(session.sample_rate),
-        format_channels(session.channels)
+        format_channels(session.channels),
+        session.wav_depth.label()
     );
-    let details = truncate_end(&details, width / 2);
-    split_line(
-        frame,
-        meta,
-        Line::from(Span::styled(
-            truncate_start(
-                &display_dir(&session.output_path),
-                width.saturating_sub(text_width(&details) + 2),
+    let device_room = width.saturating_sub(text_width(&suffix)).max(8);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            format!(
+                "{}{suffix}",
+                truncate_end(&session.device_name, device_room)
             ),
             theme::dim(),
         )),
-        Line::from(Span::styled(details, theme::dim())),
+        meta,
     );
 
     if !show_monitor {
@@ -225,6 +336,8 @@ fn render_recording(
         )),
         Line::from(Span::styled("now", theme::faint())),
     );
+
+    render_rec_meter(meter, frame.buffer_mut(), &session.meter, Instant::now());
 }
 
 const PROMPT_WIDTH: u16 = 40;

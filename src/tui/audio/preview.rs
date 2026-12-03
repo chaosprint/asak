@@ -14,18 +14,20 @@ use symphonia::default::get_probe;
 use crate::tui::{build_meter_levels, build_waveform_cache, AudioPreview, WAVEFORM_CACHE_BUCKETS};
 
 pub(crate) fn load_audio_preview(path: &Path) -> Result<AudioPreview> {
+    // The extension is only a hint: a file opened by path may have none.
     let extension = path
         .extension()
         .and_then(|ext| ext.to_str())
-        .map(|ext| ext.to_ascii_lowercase())
-        .context("Could not determine file extension")?;
+        .map(|ext| ext.to_ascii_lowercase());
 
     let file = File::open(path)
         .with_context(|| format!("Failed to open audio file '{}'", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
     let mut hint = Hint::new();
-    hint.with_extension(&extension);
+    if let Some(extension) = &extension {
+        hint.with_extension(extension);
+    }
 
     let probe_result = get_probe()
         .format(
@@ -43,26 +45,24 @@ pub(crate) fn load_audio_preview(path: &Path) -> Result<AudioPreview> {
         .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
         .context("No audio track found")?;
 
-    let sample_rate = track
-        .codec_params
-        .sample_rate
-        .context("Missing sample rate")? as f64;
-    let channels = track
-        .codec_params
-        .channels
-        .map(|channels| channels.count())
-        .context("Missing channel count")?;
-    let duration_hint = track
-        .codec_params
-        .n_frames
-        .map(|frames| frames as f32 / sample_rate as f32);
+    // The container's rate can be wrong (ALAC in M4A); the decoded packets
+    // carry the real one, so it is replaced below once the first one arrives.
+    let mut sample_rate = track.codec_params.sample_rate;
+    let n_frames = track.codec_params.n_frames;
     let track_id = track.id;
 
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .context("Failed to create decoder")?;
 
-    let mut samples = vec![Vec::new(); channels];
+    // MP4/M4A tracks (AAC, ALAC) leave the channel count to the codec, so it
+    // may only be known from the decoder or from the first decoded packet.
+    let mut channels = track
+        .codec_params
+        .channels
+        .or(decoder.codec_params().channels)
+        .map(|channels| channels.count());
+    let mut samples = vec![Vec::new(); channels.unwrap_or(0)];
 
     loop {
         let packet = match format.next_packet() {
@@ -82,6 +82,13 @@ pub(crate) fn load_audio_preview(path: &Path) -> Result<AudioPreview> {
         let decoded = decoder
             .decode(&packet)
             .context("Failed to decode audio packet")?;
+        let spec = *decoded.spec();
+        sample_rate = Some(spec.rate);
+        let channels = *channels.get_or_insert_with(|| {
+            let count = spec.channels.count();
+            samples = vec![Vec::new(); count];
+            count
+        });
         match decoded {
             AudioBufferRef::F32(buf) => {
                 for (ch, channel_samples) in samples
@@ -208,12 +215,16 @@ pub(crate) fn load_audio_preview(path: &Path) -> Result<AudioPreview> {
         }
     }
 
-    let duration = duration_hint.unwrap_or_else(|| {
-        samples
-            .first()
-            .map(|channel| channel.len() as f32 / sample_rate as f32)
-            .unwrap_or(0.0)
-    });
+    let channels = channels.context("Missing channel count")?;
+    let sample_rate = sample_rate.context("Missing sample rate")? as f64;
+    let duration = n_frames
+        .map(|frames| frames as f32 / sample_rate as f32)
+        .unwrap_or_else(|| {
+            samples
+                .first()
+                .map(|channel| channel.len() as f32 / sample_rate as f32)
+                .unwrap_or(0.0)
+        });
 
     let waveform = build_waveform_cache(&samples, WAVEFORM_CACHE_BUCKETS);
     let meters = build_meter_levels(&samples);
@@ -225,7 +236,7 @@ pub(crate) fn load_audio_preview(path: &Path) -> Result<AudioPreview> {
             .unwrap_or_default()
             .to_string(),
         path: path.to_path_buf(),
-        format: extension.to_ascii_uppercase(),
+        format: extension.unwrap_or_default().to_ascii_uppercase(),
         duration,
         sample_rate,
         channels,

@@ -4,16 +4,22 @@ use crossbeam::channel::{unbounded, Sender};
 use dasp_interpolate::linear::Linear;
 use dasp_signal::Signal as DaspSignal;
 use hound::{SampleFormat as WavSampleFormat, WavSpec, WavWriter};
-use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, Weak,
+use std::{
+    fs::File,
+    io::BufWriter,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Weak,
+    },
 };
 
 use crate::tui::{
-    default_recording_name, AudioPreview, PlaybackSession, RecordingMessage, RecordingSession,
+    default_recording_name, AudioPreview, PlaybackSession, RecMeter, RecordOptions,
+    RecordingMessage, RecordingSession, WavDepth,
 };
 
-use super::devices::{device_name, resolve_input_device, resolve_output_device};
+use super::devices::{device_name, input_config_at, resolve_input_device, resolve_output_device};
 
 /// A cpal stream that is stopped when it is dropped.
 ///
@@ -130,45 +136,38 @@ pub(crate) fn start_playback(
 pub(crate) fn start_recording_session(
     name: &str,
     preferred_device_name: Option<&str>,
+    options: &RecordOptions,
 ) -> Result<RecordingSession> {
     let device = resolve_input_device(preferred_device_name)
         .context("No configured recording device available")?;
     let device_name = device_name(&device).unwrap_or_else(|| "Unknown input device".to_string());
-    let config = device.default_input_config()?;
+    let config = match options.sample_rate {
+        Some(rate) => input_config_at(&device, rate)?,
+        None => device.default_input_config()?,
+    };
     let sample_rate = config.sample_rate() as f64;
     let channels = config.channels() as usize;
 
     let output_path = recording_output_path(name)?;
+    let mut file_writer = WavFile::create(
+        &output_path,
+        config.sample_rate(),
+        channels,
+        options.wav_depth,
+    )?;
     let (ui_tx, rx) = unbounded();
     let (writer_tx, writer_rx) = unbounded();
     let err_fn = |err| eprintln!("recording stream error: {err}");
     let is_paused = Arc::new(AtomicBool::new(false));
 
-    let writer_spec = WavSpec {
-        channels: channels as u16,
-        sample_rate: config.sample_rate(),
-        bits_per_sample: 32,
-        sample_format: WavSampleFormat::Float,
-    };
-
-    let writer_path = output_path.clone();
     let writer_thread = std::thread::spawn(move || -> Result<()> {
-        let mut writer = WavWriter::create(&writer_path, writer_spec)
-            .with_context(|| format!("Failed to create '{}'", writer_path.display()))?;
-
         while let Ok(message) = writer_rx.recv() {
             match message {
-                RecordingMessage::Samples(chunk) => {
-                    for sample in chunk {
-                        writer.write_sample(sample)?;
-                    }
-                }
+                RecordingMessage::Samples(chunk) => file_writer.write(&chunk)?,
                 RecordingMessage::Stop => break,
             }
         }
-
-        writer.finalize()?;
-        Ok(())
+        file_writer.finish()
     });
 
     let stream = match config.sample_format() {
@@ -243,7 +242,55 @@ pub(crate) fn start_recording_session(
         channels,
         device_name,
         recent_samples: Vec::new(),
+        meter: RecMeter::new(channels),
+        wav_depth: options.wav_depth,
     })
+}
+
+/// The recording's WAV file, written on its own thread as audio arrives.
+struct WavFile {
+    writer: WavWriter<BufWriter<File>>,
+    depth: WavDepth,
+}
+
+impl WavFile {
+    fn create(path: &Path, sample_rate: u32, channels: usize, depth: WavDepth) -> Result<Self> {
+        let (bits_per_sample, sample_format) = match depth {
+            WavDepth::Int16 => (16, WavSampleFormat::Int),
+            WavDepth::Int24 => (24, WavSampleFormat::Int),
+            WavDepth::Float32 => (32, WavSampleFormat::Float),
+        };
+        let spec = WavSpec {
+            channels: channels as u16,
+            sample_rate,
+            bits_per_sample,
+            sample_format,
+        };
+        let writer = WavWriter::create(path, spec)
+            .with_context(|| format!("Failed to create '{}'", path.display()))?;
+        Ok(Self { writer, depth })
+    }
+
+    /// Writes interleaved samples where ±1.0 is full scale. Integer depths
+    /// clip beyond it; float keeps whatever the device delivered.
+    fn write(&mut self, chunk: &[f32]) -> Result<()> {
+        for &sample in chunk {
+            match self.depth {
+                WavDepth::Int16 => self
+                    .writer
+                    .write_sample((sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16)?,
+                WavDepth::Int24 => self
+                    .writer
+                    .write_sample((sample.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32)?,
+                WavDepth::Float32 => self.writer.write_sample(sample)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        Ok(self.writer.finalize()?)
+    }
 }
 
 fn build_stream<T>(
@@ -358,6 +405,41 @@ mod tests {
             samples: vec![vec![0.0; frames]],
             waveform: Vec::new(),
             meters: Vec::new(),
+        }
+    }
+
+    /// One second of a stereo 440 Hz tone at half scale through the WAV
+    /// writer, read back by the same decoder the Play screen uses.
+    #[test]
+    fn writes_each_bit_depth_as_a_wav_that_decodes() {
+        for depth in [WavDepth::Int16, WavDepth::Int24, WavDepth::Float32] {
+            let path = std::env::temp_dir()
+                .join(format!("asak-writer-{}-{depth:?}.wav", std::process::id()));
+            let mut writer = WavFile::create(&path, 44_100, 2, depth).unwrap();
+            let tone = (0..44_100)
+                .flat_map(|i| {
+                    let v = (i as f32 * 440.0 * std::f32::consts::TAU / 44_100.0).sin() * 0.5;
+                    [v, v]
+                })
+                .collect::<Vec<_>>();
+            for chunk in tone.chunks(1024) {
+                writer.write(chunk).unwrap();
+            }
+            writer.finish().unwrap();
+            let preview = crate::tui::audio::load_audio_preview(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+
+            assert_eq!(preview.channels, 2, "{depth:?}");
+            assert_eq!(preview.sample_rate, 44_100.0);
+            assert!(
+                (preview.duration - 1.0).abs() < 0.01,
+                "{}",
+                preview.duration
+            );
+            let peak = preview.samples[0]
+                .iter()
+                .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+            assert!((peak - 0.5).abs() < 0.01, "{depth:?} peak {peak}");
         }
     }
 
