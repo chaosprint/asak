@@ -23,6 +23,7 @@ pub(crate) fn run_app(
         if app.active_tab == ActiveTab::Rec && app.navigation_level == NavigationLevel::TabContent {
             app.poll_recording();
         }
+        app.sync_input_preview();
 
         terminal.draw(|frame| render::render(frame.area(), frame, &app))?;
 

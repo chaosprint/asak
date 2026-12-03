@@ -72,6 +72,8 @@ Below the name are the options for the take. Press the down arrow to move throug
 - **sample rate**: only the rates the device supports are listed.
 - **bit depth**: 16-bit, 24-bit or 32-bit float.
 
+Below **input**, **level** shows what the selected input hears right now, so you can tell at a glance which one picks up sound before you record.
+
 The **size** line shows about how much disk space one minute takes with these settings. Press `Enter` from any row to start.
 
 The monitor shows the last five seconds of recorded audio. Below it, the level meter shows the peak of every input channel: mono fills from left to right, stereo grows outwards from the middle, and three to eight channels get a numbered row each. Past eight, two channels share a row, one in the upper half and one in the lower. When a channel reaches full scale its bar turns red and its **clip** light stays on for two seconds. Press `Space` to pause, then press it again to resume. Paused time is left out of the take.
@@ -82,7 +84,7 @@ To discard a take, press `Esc`. Recording pauses while you decide. The default c
 
 ## Choose an audio device
 
-Open **settings**. Highlight **playback** to change the output device or **recording** to change the input. Press `Enter` to open the device list. Move the highlight to the device you want, then press `Enter` to finish. Press `r` if you need to rescan after plugging in a device.
+Open **settings**. Highlight **playback** to change the output device or **recording** to change the input. Press `Enter` to open the device list. Move the highlight to the device you want, then press `Enter` to finish. While the recording list is open, **level** under it shows the highlighted input live. Press `r` if you need to rescan after plugging in a device.
 
 The **about** screen shows the running version.
 

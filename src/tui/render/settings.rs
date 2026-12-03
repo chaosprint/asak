@@ -4,7 +4,11 @@ use ratatui::{
     widgets::Paragraph,
 };
 
-use super::{column, row, split_line};
+use super::{
+    column,
+    rec::{input_level_rows, render_input_level},
+    row, split_line,
+};
 use crate::tui::{theme, truncate_end, App, SettingsField};
 
 const SETTINGS_WIDTH: u16 = 72;
@@ -83,6 +87,13 @@ pub(super) fn render_settings(area: Rect, frame: &mut ratatui::Frame<'_>, app: &
         );
         next += 2;
 
+        // The highlighted input's live level sits under the list.
+        let level_rows = if settings.focused_field == SettingsField::RecordingDevice {
+            input_level_rows(app) + 1
+        } else {
+            0
+        };
+
         if devices.is_empty() {
             frame.render_widget(
                 Paragraph::new(Span::styled("    no devices found", theme::faint())),
@@ -92,7 +103,7 @@ pub(super) fn render_settings(area: Rect, frame: &mut ratatui::Frame<'_>, app: &
         }
 
         // Keep the chosen device on screen when the list is longer than the space.
-        let rows = (col.height.saturating_sub(next + 2)) as usize;
+        let rows = (col.height.saturating_sub(next + 2 + level_rows)) as usize;
         let skip = selected.saturating_sub(rows.saturating_sub(1));
         for (index, device) in devices.iter().enumerate().skip(skip).take(rows) {
             let is_selected = index == selected;
@@ -110,6 +121,22 @@ pub(super) fn render_settings(area: Rect, frame: &mut ratatui::Frame<'_>, app: &
             ]);
             frame.render_widget(Paragraph::new(line), row(col, next));
             next += 1;
+        }
+
+        if level_rows > 0 {
+            next += 1;
+            let label = 6u16;
+            frame.render_widget(
+                Paragraph::new(Span::styled("  level", theme::dim())),
+                row(col, next),
+            );
+            let area = Rect {
+                x: col.x + label + 2,
+                y: col.y + next,
+                width: col.width.saturating_sub(label + 2),
+                height: level_rows - 1,
+            };
+            render_input_level(area, frame, app);
         }
     }
 

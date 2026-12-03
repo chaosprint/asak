@@ -146,6 +146,11 @@ impl DeviceSettings {
             .map(String::as_str)
     }
 
+    /// The input list is open in Settings, so its level is worth showing.
+    pub(crate) fn is_choosing_input(&self) -> bool {
+        self.is_selecting_device() && self.focused_field == SettingsField::RecordingDevice
+    }
+
     pub(crate) fn selected_input_name(&self) -> Option<&str> {
         self.input_devices
             .get(self.selected_input)

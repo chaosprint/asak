@@ -50,8 +50,39 @@ fn field(label: &str, value: String, value_style: Style) -> Line<'static> {
     ])
 }
 
+/// Rows the level of the input being chosen takes.
+pub(super) fn input_level_rows(app: &App) -> u16 {
+    app.input_preview
+        .as_ref()
+        .map_or(1, |preview| meter_rows(preview.meter.peaks.len()))
+}
+
+/// The live level of the input being chosen, or why there is none.
+pub(super) fn render_input_level(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
+    if let Some(preview) = &app.input_preview {
+        render_level_meter(
+            area,
+            frame.buffer_mut(),
+            &preview.meter.levels(Instant::now()),
+        );
+        return;
+    }
+    let (message, style) = match app.input_preview_failure() {
+        Some(message) => (message, theme::error()),
+        None => ("—", theme::faint()),
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_end(message, area.width as usize),
+            style,
+        )),
+        area,
+    );
+}
+
 fn render_ready(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
-    let col = column(area, REC_WIDTH, REC_HEIGHT);
+    let level_rows = input_level_rows(app);
+    let col = column(area, REC_WIDTH, REC_HEIGHT + level_rows);
     let width = col.width as usize;
     let focus = app.rec_focus;
 
@@ -126,9 +157,26 @@ fn render_ready(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
         position,
     );
 
+    // What the input hears right now, so the right one is easy to pick.
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            format!("{:<LABEL_WIDTH$}", "level"),
+            theme::dim(),
+        )),
+        row(col, 6),
+    );
+    let level_area = Rect {
+        x: col.x + LABEL_WIDTH as u16,
+        y: col.y + 6,
+        width: col.width.saturating_sub(LABEL_WIDTH as u16),
+        height: level_rows,
+    };
+    render_input_level(level_area, frame, app);
+    let shift = level_rows;
+
     option_row(
         frame,
-        row(col, 6),
+        row(col, 6 + shift),
         "sample rate",
         options
             .sample_rate
@@ -141,7 +189,7 @@ fn render_ready(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
 
     option_row(
         frame,
-        row(col, 7),
+        row(col, 7 + shift),
         "bit depth",
         options.wav_depth.label().to_string(),
         focus == RecField::BitDepth,
@@ -159,19 +207,19 @@ fn render_ready(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App) {
                     Span::styled(format!("{:<LABEL_WIDTH$}", "size"), theme::dim()),
                     Span::styled(left.clone(), theme::text()),
                 ])),
-                row(col, 9),
+                row(col, 9 + shift),
             );
             let room = width.saturating_sub(LABEL_WIDTH + text_width(&left) + 2);
             if text_width(&how) <= room {
                 frame.render_widget(
                     Paragraph::new(Span::styled(how, theme::faint())).alignment(Alignment::Right),
-                    row(col, 9),
+                    row(col, 9 + shift),
                 );
             }
         }
     }
 
-    let mut next = 11;
+    let mut next = 11 + shift;
     if let Some(path) = &app.last_recording_path {
         frame.render_widget(
             Paragraph::new(field(

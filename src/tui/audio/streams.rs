@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, StreamTrait};
-use crossbeam::channel::{unbounded, Sender};
+use crossbeam::channel::{unbounded, Receiver};
 use dasp_interpolate::linear::Linear;
 use dasp_signal::Signal as DaspSignal;
 use hound::{SampleFormat as WavSampleFormat, WavSpec, WavWriter};
@@ -21,6 +21,31 @@ use crate::tui::{
 
 use super::devices::{device_name, input_config_at, resolve_input_device, resolve_output_device};
 use super::mix::{mix_matrix, ChannelPan};
+
+/// The first serious error a stream reported, such as its device going away
+/// or changing sample rate, kept for the UI to show. Written from cpal's
+/// error callback instead of stderr, which would draw over the screen.
+#[derive(Clone, Default)]
+pub(crate) struct StreamFault(Arc<parking_lot::Mutex<Option<String>>>);
+
+impl StreamFault {
+    pub(crate) fn get(&self) -> Option<String> {
+        self.0.lock().clone()
+    }
+
+    /// The error callback for a stream. Glitches and notices that leave the
+    /// stream running are not kept.
+    fn reporter(&self) -> impl FnMut(cpal::Error) + Send + 'static {
+        let fault = self.0.clone();
+        move |err: cpal::Error| {
+            use cpal::ErrorKind::{DeviceChanged, RealtimeDenied, Xrun};
+            if matches!(err.kind(), Xrun | RealtimeDenied | DeviceChanged) {
+                return;
+            }
+            fault.lock().get_or_insert_with(|| err.to_string());
+        }
+    }
+}
 
 /// A cpal stream that is stopped when it is dropped.
 ///
@@ -43,6 +68,7 @@ pub(crate) fn start_playback(
 ) -> Result<PlaybackSession> {
     let device = resolve_output_device(preferred_device_name)
         .context("No configured playback device available")?;
+    let device_name = device_name(&device).unwrap_or_else(|| "Unknown output device".to_string());
     let config = device.default_output_config()?;
 
     let output_channels = config.channels() as usize;
@@ -74,7 +100,8 @@ pub(crate) fn start_playback(
     let samples = Arc::new(resampled_data);
     let control = Arc::new(PlaybackControl::default());
 
-    let err_fn = |err| eprintln!("audio stream error: {err}");
+    let fault = StreamFault::default();
+    let err_fn = fault.reporter();
 
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => build_stream::<f32>(
@@ -144,6 +171,8 @@ pub(crate) fn start_playback(
         samples,
         frame_len,
         sample_rate: output_sample_rate,
+        device_name,
+        fault,
     })
 }
 
@@ -171,7 +200,6 @@ pub(crate) fn start_recording_session(
     )?;
     let (ui_tx, rx) = unbounded();
     let (writer_tx, writer_rx) = unbounded();
-    let err_fn = |err| eprintln!("recording stream error: {err}");
     let is_paused = Arc::new(AtomicBool::new(false));
 
     let writer_thread = std::thread::spawn(move || -> Result<()> {
@@ -184,80 +212,18 @@ pub(crate) fn start_recording_session(
         file_writer.finish()
     });
 
-    let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => build_input_stream::<f32, _>(
-            &device,
-            config.into(),
-            ui_tx.clone(),
-            writer_tx.clone(),
-            is_paused.clone(),
-            |sample| sample,
-            err_fn,
-        )?,
-        cpal::SampleFormat::I8 => build_input_stream::<i8, _>(
-            &device,
-            config.into(),
-            ui_tx.clone(),
-            writer_tx.clone(),
-            is_paused.clone(),
-            |sample| sample as f32 / i8::MAX as f32,
-            err_fn,
-        )?,
-        cpal::SampleFormat::I16 => build_input_stream::<i16, _>(
-            &device,
-            config.into(),
-            ui_tx.clone(),
-            writer_tx.clone(),
-            is_paused.clone(),
-            |sample| sample as f32 / i16::MAX as f32,
-            err_fn,
-        )?,
-        cpal::SampleFormat::I32 => build_input_stream::<i32, _>(
-            &device,
-            config.into(),
-            ui_tx.clone(),
-            writer_tx.clone(),
-            is_paused.clone(),
-            |sample| sample as f32 / i32::MAX as f32,
-            err_fn,
-        )?,
-        cpal::SampleFormat::U16 => build_input_stream::<u16, _>(
-            &device,
-            config.into(),
-            ui_tx.clone(),
-            writer_tx.clone(),
-            is_paused.clone(),
-            |sample| (sample as f32 / u16::MAX as f32) * 2.0 - 1.0,
-            err_fn,
-        )?,
-        cpal::SampleFormat::U32 => build_input_stream::<u32, _>(
-            &device,
-            config.into(),
-            ui_tx,
-            writer_tx.clone(),
-            is_paused.clone(),
-            |sample| (sample as f32 / u32::MAX as f32) * 2.0 - 1.0,
-            err_fn,
-        )?,
-        cpal::SampleFormat::I24 => build_input_stream::<cpal::I24, _>(
-            &device,
-            config.into(),
-            ui_tx.clone(),
-            writer_tx.clone(),
-            is_paused.clone(),
-            cpal::Sample::to_sample::<f32>,
-            err_fn,
-        )?,
-        cpal::SampleFormat::F64 => build_input_stream::<f64, _>(
-            &device,
-            config.into(),
-            ui_tx.clone(),
-            writer_tx.clone(),
-            is_paused.clone(),
-            |sample| sample as f32,
-            err_fn,
-        )?,
-        _ => anyhow::bail!("Unsupported input sample format"),
+    let fault = StreamFault::default();
+    let stream = {
+        let writer_tx = writer_tx.clone();
+        let is_paused = is_paused.clone();
+        open_input_stream(&device, config, &fault, move |chunk| {
+            // Paused: the microphone keeps running, its audio is dropped.
+            if is_paused.load(Ordering::Relaxed) {
+                return;
+            }
+            let _ = ui_tx.send(chunk.clone());
+            let _ = writer_tx.send(RecordingMessage::Samples(chunk));
+        })?
     };
 
     stream.play()?;
@@ -276,6 +242,109 @@ pub(crate) fn start_recording_session(
         recent_samples: Vec::new(),
         meter: RecMeter::new(channels),
         wav_depth: options.wav_depth,
+        fault,
+    })
+}
+
+/// An input opened only to show its level while it is being chosen.
+pub(crate) struct InputPreview {
+    _stream: OwnedStream,
+    rx: Receiver<Vec<f32>>,
+    /// The device asked for; None for the default input.
+    pub(crate) device_name: Option<String>,
+    pub(crate) meter: RecMeter,
+    pub(crate) fault: StreamFault,
+}
+
+impl InputPreview {
+    /// Takes the audio that arrived since the last call into the meter.
+    pub(crate) fn poll(&mut self) {
+        let chunks = self.rx.try_iter().collect::<Vec<_>>();
+        self.meter
+            .update(chunks.iter().map(Vec::as_slice), std::time::Instant::now());
+    }
+}
+
+pub(crate) fn start_input_preview(preferred_device_name: Option<&str>) -> Result<InputPreview> {
+    let device = resolve_input_device(preferred_device_name)?;
+    let config = device.default_input_config()?;
+    let channels = config.channels() as usize;
+    let (tx, rx) = unbounded();
+    let fault = StreamFault::default();
+    let stream = open_input_stream(&device, config, &fault, move |chunk| {
+        let _ = tx.send(chunk);
+    })?;
+    stream.play()?;
+    Ok(InputPreview {
+        _stream: OwnedStream(stream),
+        rx,
+        device_name: preferred_device_name.map(str::to_owned),
+        meter: RecMeter::new(channels),
+        fault,
+    })
+}
+
+/// Opens `device` for recording in `config` and hands every buffer to
+/// `deliver` as interleaved f32, where ±1.0 is full scale.
+fn open_input_stream(
+    device: &cpal::Device,
+    config: cpal::SupportedStreamConfig,
+    fault: &StreamFault,
+    deliver: impl FnMut(Vec<f32>) + Send + 'static,
+) -> Result<cpal::Stream> {
+    let err_fn = fault.reporter();
+    let format = config.sample_format();
+    let config: cpal::StreamConfig = config.into();
+    Ok(match format {
+        cpal::SampleFormat::F32 => {
+            build_input_stream::<f32, _>(device, config, |sample| sample, deliver, err_fn)?
+        }
+        cpal::SampleFormat::I8 => build_input_stream::<i8, _>(
+            device,
+            config,
+            |sample| sample as f32 / i8::MAX as f32,
+            deliver,
+            err_fn,
+        )?,
+        cpal::SampleFormat::I16 => build_input_stream::<i16, _>(
+            device,
+            config,
+            |sample| sample as f32 / i16::MAX as f32,
+            deliver,
+            err_fn,
+        )?,
+        cpal::SampleFormat::I32 => build_input_stream::<i32, _>(
+            device,
+            config,
+            |sample| sample as f32 / i32::MAX as f32,
+            deliver,
+            err_fn,
+        )?,
+        cpal::SampleFormat::U16 => build_input_stream::<u16, _>(
+            device,
+            config,
+            |sample| (sample as f32 / u16::MAX as f32) * 2.0 - 1.0,
+            deliver,
+            err_fn,
+        )?,
+        cpal::SampleFormat::U32 => build_input_stream::<u32, _>(
+            device,
+            config,
+            |sample| (sample as f32 / u32::MAX as f32) * 2.0 - 1.0,
+            deliver,
+            err_fn,
+        )?,
+        cpal::SampleFormat::I24 => build_input_stream::<cpal::I24, _>(
+            device,
+            config,
+            cpal::Sample::to_sample::<f32>,
+            deliver,
+            err_fn,
+        )?,
+        cpal::SampleFormat::F64 => {
+            build_input_stream::<f64, _>(device, config, |sample| sample as f32, deliver, err_fn)?
+        }
+        _ => anyhow::bail!("Unsupported input sample format"),
     })
 }
 
@@ -396,10 +465,8 @@ where
 fn build_input_stream<T, F>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    ui_tx: Sender<Vec<f32>>,
-    writer_tx: Sender<RecordingMessage>,
-    is_paused: Arc<AtomicBool>,
     convert: F,
+    mut deliver: impl FnMut(Vec<f32>) + Send + 'static,
     err_fn: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream>
 where
@@ -409,13 +476,7 @@ where
     Ok(device.build_input_stream(
         config,
         move |input: &[T], _: &cpal::InputCallbackInfo| {
-            // Paused: the microphone keeps running, its audio is dropped.
-            if is_paused.load(Ordering::Relaxed) {
-                return;
-            }
-            let chunk = input.iter().copied().map(convert).collect::<Vec<_>>();
-            let _ = ui_tx.send(chunk.clone());
-            let _ = writer_tx.send(RecordingMessage::Samples(chunk));
+            deliver(input.iter().copied().map(convert).collect());
         },
         err_fn,
         None,
@@ -439,6 +500,26 @@ fn recording_output_path(name: &str) -> Result<std::path::PathBuf> {
 mod tests {
     use super::*;
     use std::{path::PathBuf, thread::sleep, time::Duration};
+
+    /// Glitches are not kept; the first error that stops the stream is.
+    #[test]
+    fn fault_keeps_the_first_stopping_error() {
+        let fault = StreamFault::default();
+        let mut report = fault.reporter();
+        report(cpal::ErrorKind::Xrun.into());
+        report(cpal::ErrorKind::RealtimeDenied.into());
+        assert_eq!(fault.get(), None);
+        report(cpal::Error::with_message(
+            cpal::ErrorKind::StreamInvalidated,
+            "Device sample rate changed",
+        ));
+        report(cpal::Error::with_message(
+            cpal::ErrorKind::DeviceNotAvailable,
+            "Device disconnected",
+        ));
+        let kept = fault.get().unwrap();
+        assert!(kept.contains("sample rate changed"), "{kept}");
+    }
 
     /// Two seconds of silence, so the test makes no sound.
     fn silent_preview() -> AudioPreview {

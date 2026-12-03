@@ -22,6 +22,8 @@ const BROWSER_HEIGHT: u16 = 30;
 const BROWSER_HEADER_ROWS: u16 = 4;
 const PREVIEW_WIDTH: u16 = 100;
 const PREVIEW_HEIGHT: u16 = 15;
+/// Room kept for the file's path before the output device's name is cut.
+const MIN_PATH_WIDTH: usize = 24;
 
 const MARKER_WIDTH: usize = 2;
 const SIZE_WIDTH: usize = 9;
@@ -51,6 +53,7 @@ pub(super) fn render_play(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App)
             preview,
             playback_status(app),
             app.playback_snapshot(),
+            app.playback_device(),
         ),
         PlayView::PreviewError { path, message } => {
             render_preview_error(area, frame, path, message)
@@ -277,6 +280,13 @@ fn playback_status(app: &App) -> Line<'static> {
     if app.is_playback_looping() {
         spans.push(Span::styled("⟲ loop   ", theme::accent()));
     }
+    if let Some(fault) = app.playback_fault() {
+        spans.push(Span::styled(
+            format!("output stopped: {fault}"),
+            theme::error(),
+        ));
+        return Line::from(spans);
+    }
     spans.push(if app.is_playback_finished() {
         Span::styled("■ ended", theme::dim())
     } else if app.is_playback_paused() {
@@ -293,6 +303,7 @@ fn render_preview(
     preview: &AudioPreview,
     status: Line<'static>,
     playback: Option<PlaybackSnapshot>,
+    device: Option<&str>,
 ) {
     let meter_levels = playback
         .as_ref()
@@ -384,12 +395,23 @@ fn render_preview(
 
     render_level_meter(meters, frame.buffer_mut(), &meter_levels);
 
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            truncate_start(&display_dir(&preview.path), width),
+    // The file's path, and on the right the output it plays on; the device
+    // name gives way first, down to a few characters, then the path.
+    let device = device
+        .map(|name| {
+            let room = width.saturating_sub(MIN_PATH_WIDTH + 4).max(8);
+            format!("→ {}", truncate_end(name, room))
+        })
+        .unwrap_or_default();
+    let path_room = width.saturating_sub(text_width(&device) + 2);
+    split_line(
+        frame,
+        path,
+        Line::from(Span::styled(
+            truncate_start(&display_dir(&preview.path), path_room),
             theme::faint(),
         )),
-        path,
+        Line::from(Span::styled(device, theme::dim())),
     );
 }
 

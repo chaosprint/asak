@@ -14,13 +14,18 @@ use std::{
 
 use crate::tui::{
     audio::{
-        input_caps, load_audio_preview, load_browser_entries, start_playback,
-        start_recording_session, ChannelPan, OwnedStream,
+        input_caps, load_audio_preview, load_browser_entries, start_input_preview, start_playback,
+        start_recording_session, ChannelPan, InputPreview, OwnedStream, StreamFault,
     },
     char_to_byte_index, default_recording_cursor, default_recording_name, downmix_interleaved,
     ChannelLevel, DeviceSettings, InputCaps, RecMeter, RecordOptions, WavDepth,
     RECENT_WAVEFORM_VIEW_SECONDS,
 };
+
+/// How long the highlight rests on an input before its level is opened, so
+/// stepping past a Bluetooth headset's microphone does not switch the
+/// headset into call mode.
+const PREVIEW_SETTLE: Duration = Duration::from_millis(350);
 
 /// The rows of the record screen, top to bottom; ↑↓ moves between them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +195,11 @@ pub(crate) struct PlaybackSession {
     pub(crate) samples: Arc<Vec<Vec<f32>>>,
     pub(crate) frame_len: usize,
     pub(crate) sample_rate: f64,
+    /// The output actually opened: the default one when the device chosen
+    /// in Settings is missing.
+    pub(crate) device_name: String,
+    /// Set if the output stopped, such as the device being unplugged.
+    pub(crate) fault: StreamFault,
 }
 
 pub(crate) enum RecordingMessage {
@@ -215,6 +225,8 @@ pub(crate) struct RecordingSession {
     /// Per-channel input levels; the waveform above is a mono mix, which
     /// could hide one channel clipping.
     pub(crate) meter: RecMeter,
+    /// Set if the input stopped delivering, such as a changed sample rate.
+    pub(crate) fault: StreamFault,
 }
 
 impl RecordingSession {
@@ -235,6 +247,8 @@ pub(crate) struct PendingRecordingStop {
     pub(crate) rx: Receiver<Result<PathBuf>>,
     /// The take is being deleted rather than saved.
     pub(crate) discard: bool,
+    /// Why the take ended on its own, shown once it is saved.
+    pub(crate) note: Option<String>,
 }
 
 /// The "discard this take?" prompt shown over a recording after Esc.
@@ -272,6 +286,12 @@ pub(crate) struct App {
     pub(crate) rec_caps: Option<InputCaps>,
     pub(crate) device_settings: DeviceSettings,
     pub(crate) recording_session: Option<RecordingSession>,
+    /// The input being chosen, opened to show its level before a take.
+    pub(crate) input_preview: Option<InputPreview>,
+    /// The input that could not be opened for its level, and why.
+    pub(crate) input_preview_error: Option<(Option<String>, String)>,
+    /// The input the preview should switch to, and since when.
+    preview_wanted: Option<(Option<String>, Instant)>,
     pub(crate) rec_discard_prompt: Option<DiscardPrompt>,
     pub(crate) pending_recording_stop: Option<PendingRecordingStop>,
     pub(crate) recording_error: Option<String>,
@@ -307,6 +327,9 @@ impl App {
             rec_caps: None,
             device_settings: DeviceSettings::new(),
             recording_session: None,
+            input_preview: None,
+            input_preview_error: None,
+            preview_wanted: None,
             rec_discard_prompt: None,
             pending_recording_stop: None,
             recording_error: None,
@@ -695,6 +718,15 @@ impl App {
         let Some(session) = &mut self.recording_session else {
             return;
         };
+        // An input that stops (unplugged, or its sample rate changed) cannot
+        // carry on into the same file: keep what was recorded.
+        if let Some(fault) = session.fault.get() {
+            self.stop_recording();
+            if let Some(pending) = &mut self.pending_recording_stop {
+                pending.note = Some(format!("Recording stopped and saved: {fault}"));
+            }
+            return;
+        }
 
         let chunks = session.rx.try_iter().collect::<Vec<_>>();
         session
@@ -730,8 +762,9 @@ impl App {
                 self.recording_error = None;
             }
             Ok(Ok(output_path)) => {
+                self.recording_error = pending.note.clone();
                 self.pending_recording_stop = None;
-                self.recording_error = None;
+                self.refresh_rec_caps();
                 self.navigation_level = NavigationLevel::TabSelect;
                 self.last_recording_path = Some(output_path);
                 if let Some(path) = self.last_recording_path.clone() {
@@ -758,6 +791,8 @@ impl App {
 
         self.recording_error = None;
         self.last_recording_path = None;
+        // The take opens the input itself.
+        self.input_preview = None;
 
         match start_recording_session(
             &self.rec_file_name,
@@ -810,6 +845,7 @@ impl App {
             self.pending_recording_stop = Some(PendingRecordingStop {
                 rx: result_rx,
                 discard,
+                note: None,
             });
         }
     }
@@ -844,6 +880,101 @@ impl App {
         {
             session.set_paused(prompt.was_paused);
         }
+    }
+
+    /// The input whose level should show now: the selected one, on the
+    /// record screen before a take or while its list is open in Settings.
+    fn wanted_preview(&self) -> Option<Option<String>> {
+        let in_content = self.navigation_level == NavigationLevel::TabContent;
+        let on_record_screen = in_content
+            && self.active_tab == ActiveTab::Rec
+            && self.recording_session.is_none()
+            && self.pending_recording_stop.is_none();
+        let in_input_list = in_content
+            && self.active_tab == ActiveTab::Settings
+            && self.device_settings.is_choosing_input();
+        (on_record_screen || in_input_list).then(|| {
+            self.device_settings
+                .selected_input_name()
+                .map(str::to_owned)
+        })
+    }
+
+    /// Opens, swaps or closes the level preview to match what is on screen,
+    /// and feeds its meter. An input is opened once the choice has rested
+    /// for a moment; one that failed is not retried until another is chosen.
+    pub(crate) fn sync_input_preview(&mut self) {
+        // A broken preview (its device's rate changed, say) is reopened as
+        // it is now, and the record options follow the new format.
+        if self
+            .input_preview
+            .as_ref()
+            .is_some_and(|preview| preview.fault.get().is_some())
+        {
+            self.input_preview = None;
+            self.refresh_rec_caps();
+        }
+
+        let wanted = self.wanted_preview();
+        let current = self
+            .input_preview
+            .as_ref()
+            .map(|preview| &preview.device_name);
+        if current == wanted.as_ref() {
+            self.preview_wanted = None;
+        } else {
+            self.input_preview = None;
+            let now = Instant::now();
+            let since = match &self.preview_wanted {
+                Some((pending, since)) if Some(pending) == wanted.as_ref() => *since,
+                _ => {
+                    self.preview_wanted = wanted.clone().map(|name| (name, now));
+                    now
+                }
+            };
+            let settled = now.duration_since(since) >= PREVIEW_SETTLE;
+            if let Some(name) = wanted.filter(|_| settled) {
+                self.preview_wanted = None;
+                let failed_before = self
+                    .input_preview_error
+                    .as_ref()
+                    .is_some_and(|(failed, _)| *failed == name);
+                if !failed_before {
+                    match start_input_preview(name.as_deref()) {
+                        Ok(preview) => {
+                            self.input_preview = Some(preview);
+                            self.input_preview_error = None;
+                        }
+                        Err(err) => self.input_preview_error = Some((name, err.to_string())),
+                    }
+                }
+            }
+        }
+        if let Some(preview) = &mut self.input_preview {
+            preview.poll();
+        }
+    }
+
+    /// Why the selected input shows no level, if it failed to open.
+    pub(crate) fn input_preview_failure(&self) -> Option<&str> {
+        self.input_preview_error
+            .as_ref()
+            .filter(|(name, _)| name.as_deref() == self.device_settings.selected_input_name())
+            .map(|(_, message)| message.as_str())
+    }
+
+    /// The output the file is playing on.
+    pub(crate) fn playback_device(&self) -> Option<&str> {
+        self.playback_session
+            .as_ref()
+            .map(|session| session.device_name.as_str())
+    }
+
+    /// The playback stream's error, if it stopped.
+    pub(crate) fn playback_fault(&self) -> Option<String> {
+        self.playback_session
+            .as_ref()
+            .and_then(|session| session.fault.get())
     }
 
     /// Reads what the selected input can record and fits the choices to it.
@@ -985,7 +1116,11 @@ impl App {
                 KeyCode::Down | KeyCode::Char('j') => self.device_settings.select_next_device(),
                 KeyCode::Enter => self.device_settings.leave_field(),
                 KeyCode::Backspace => self.device_settings.leave_field(),
-                KeyCode::Char('r') => self.device_settings.refresh(),
+                KeyCode::Char('r') => {
+                    // An input that failed may work now.
+                    self.input_preview_error = None;
+                    self.device_settings.refresh();
+                }
                 _ => {}
             }
             return;
