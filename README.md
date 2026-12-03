@@ -2,7 +2,7 @@
 
 `asak` is a keyboard-driven audio tool for the terminal. Open a file to follow its waveform during playback, or record a WAV take from your microphone.
 
-<img width="912" height="740" alt="SCR-20261203-gzvn" src="https://github.com/user-attachments/assets/b94c6fad-a494-4dd7-95f6-fa1352029644" />
+<img width="912" height="740" alt="SCR-20261203-haww" src="https://github.com/user-attachments/assets/21f8da4a-d9b5-4af4-be2f-5626f7503956" />
 
 
 ## Install
