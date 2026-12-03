@@ -20,6 +20,7 @@ use crate::tui::{
 };
 
 use super::devices::{device_name, input_config_at, resolve_input_device, resolve_output_device};
+use super::mix::{mix_matrix, ChannelPan};
 
 /// A cpal stream that is stopped when it is dropped.
 ///
@@ -46,21 +47,25 @@ pub(crate) fn start_playback(
 
     let output_channels = config.channels() as usize;
     let output_sample_rate = config.sample_rate() as f64;
-    let source_channels = preview.samples.len().max(1);
 
-    let mut resampled_data = vec![Vec::new(); output_channels];
-    for (output_channel, channel_samples) in resampled_data.iter_mut().enumerate() {
-        let source_index = output_channel.min(source_channels - 1);
-        let source_samples = preview.samples[source_index].clone();
-        let mut source = dasp_signal::from_iter(source_samples.into_iter());
-        let a = DaspSignal::next(&mut source);
-        let b = DaspSignal::next(&mut source);
-        let interp = Linear::new(a, b);
-        let signal =
+    // The file's own channels at the output rate; they are mapped onto the
+    // device's channels in the callback, so the meter can show the file.
+    let resampled_data = preview
+        .samples
+        .iter()
+        .map(|channel| {
+            let mut source = dasp_signal::from_iter(channel.iter().copied());
+            let a = DaspSignal::next(&mut source);
+            let b = DaspSignal::next(&mut source);
+            let interp = Linear::new(a, b);
             DaspSignal::from_hz_to_hz(source, interp, preview.sample_rate, output_sample_rate)
-                .until_exhausted();
-        *channel_samples = signal.collect();
-    }
+                .until_exhausted()
+                .collect::<Vec<f32>>()
+        })
+        .collect::<Vec<_>>();
+    let mut pans = preview.channel_pans.clone();
+    pans.resize(resampled_data.len(), ChannelPan::Centre);
+    let mix = mix_matrix(&pans, output_channels);
 
     let frame_len = resampled_data
         .first()
@@ -77,45 +82,45 @@ pub(crate) fn start_playback(
             &device,
             &config.into(),
             Arc::downgrade(&samples),
+            mix.clone(),
             pointer.clone(),
             is_paused.clone(),
-            frame_len,
             err_fn,
         )?,
         cpal::SampleFormat::I16 => build_stream::<i16>(
             &device,
             &config.into(),
             Arc::downgrade(&samples),
+            mix.clone(),
             pointer.clone(),
             is_paused.clone(),
-            frame_len,
             err_fn,
         )?,
         cpal::SampleFormat::U16 => build_stream::<u16>(
             &device,
             &config.into(),
             Arc::downgrade(&samples),
+            mix.clone(),
             pointer.clone(),
             is_paused.clone(),
-            frame_len,
             err_fn,
         )?,
         cpal::SampleFormat::I32 => build_stream::<i32>(
             &device,
             &config.into(),
             Arc::downgrade(&samples),
+            mix.clone(),
             pointer.clone(),
             is_paused.clone(),
-            frame_len,
             err_fn,
         )?,
         cpal::SampleFormat::U32 => build_stream::<u32>(
             &device,
             &config.into(),
             Arc::downgrade(&samples),
+            mix.clone(),
             pointer.clone(),
             is_paused.clone(),
-            frame_len,
             err_fn,
         )?,
         _ => anyhow::bail!("Unsupported output sample format"),
@@ -299,9 +304,10 @@ fn build_stream<T>(
     // Weak: if a backend ever keeps the stream (and this callback) alive
     // after the session is dropped, the decoded audio is still freed.
     samples: Weak<Vec<Vec<f32>>>,
+    // Gains from each file channel to each output channel.
+    mix: Vec<Vec<f32>>,
     pointer: Arc<AtomicUsize>,
     is_paused: Arc<AtomicBool>,
-    frame_len: usize,
     err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream>
 where
@@ -317,14 +323,23 @@ where
                 .as_ref()
                 .filter(|_| !is_paused.load(Ordering::Relaxed));
             let mut frame_index = pointer.load(Ordering::Relaxed);
+            let frame_len = playing
+                .and_then(|samples| samples.first())
+                .map_or(0, Vec::len);
 
             for frame in output.chunks_mut(channel_count) {
                 for (channel_index, sample) in frame.iter_mut().enumerate() {
-                    let value = playing
-                        .and_then(|samples| samples.get(channel_index))
-                        .and_then(|channel| channel.get(frame_index))
-                        .copied()
-                        .unwrap_or(0.0);
+                    let value = match (playing, mix.get(channel_index)) {
+                        (Some(samples), Some(gains)) => gains
+                            .iter()
+                            .zip(samples.iter())
+                            .filter(|(gain, _)| **gain != 0.0)
+                            .map(|(gain, channel)| {
+                                gain * channel.get(frame_index).copied().unwrap_or(0.0)
+                            })
+                            .sum(),
+                        _ => 0.0,
+                    };
                     *sample = T::from_sample(value);
                 }
 
@@ -402,6 +417,7 @@ mod tests {
             duration: 2.0,
             sample_rate,
             channels: 1,
+            channel_pans: vec![ChannelPan::Left],
             samples: vec![vec![0.0; frames]],
             waveform: Vec::new(),
             meters: Vec::new(),

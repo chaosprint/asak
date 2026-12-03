@@ -8,7 +8,7 @@ use std::{io::stdout, path::PathBuf};
 
 mod audio;
 mod constants;
-mod rec_meter;
+mod level_meter;
 mod record_options;
 mod render;
 mod runtime;
@@ -19,7 +19,7 @@ mod util;
 mod waveform;
 
 pub(crate) use constants::*;
-pub(crate) use rec_meter::*;
+pub(crate) use level_meter::*;
 pub(crate) use record_options::*;
 pub(crate) use settings::*;
 pub(crate) use state::*;

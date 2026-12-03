@@ -11,7 +11,8 @@ use symphonia::core::{
 };
 use symphonia::default::get_probe;
 
-use crate::tui::{build_meter_levels, build_waveform_cache, AudioPreview, WAVEFORM_CACHE_BUCKETS};
+use super::mix::channel_pans;
+use crate::tui::{build_waveform_cache, file_levels, AudioPreview, WAVEFORM_CACHE_BUCKETS};
 
 pub(crate) fn load_audio_preview(path: &Path) -> Result<AudioPreview> {
     // The extension is only a hint: a file opened by path may have none.
@@ -57,11 +58,11 @@ pub(crate) fn load_audio_preview(path: &Path) -> Result<AudioPreview> {
 
     // MP4/M4A tracks (AAC, ALAC) leave the channel count to the codec, so it
     // may only be known from the decoder or from the first decoded packet.
-    let mut channels = track
+    let mut layout = track
         .codec_params
         .channels
-        .or(decoder.codec_params().channels)
-        .map(|channels| channels.count());
+        .or(decoder.codec_params().channels);
+    let mut channels = layout.map(|channels| channels.count());
     let mut samples = vec![Vec::new(); channels.unwrap_or(0)];
 
     loop {
@@ -84,6 +85,7 @@ pub(crate) fn load_audio_preview(path: &Path) -> Result<AudioPreview> {
             .context("Failed to decode audio packet")?;
         let spec = *decoded.spec();
         sample_rate = Some(spec.rate);
+        layout.get_or_insert(spec.channels);
         let channels = *channels.get_or_insert_with(|| {
             let count = spec.channels.count();
             samples = vec![Vec::new(); count];
@@ -227,7 +229,7 @@ pub(crate) fn load_audio_preview(path: &Path) -> Result<AudioPreview> {
         });
 
     let waveform = build_waveform_cache(&samples, WAVEFORM_CACHE_BUCKETS);
-    let meters = build_meter_levels(&samples);
+    let meters = file_levels(&samples);
 
     Ok(AudioPreview {
         name: path
@@ -240,6 +242,7 @@ pub(crate) fn load_audio_preview(path: &Path) -> Result<AudioPreview> {
         duration,
         sample_rate,
         channels,
+        channel_pans: channel_pans(layout, channels),
         samples,
         waveform,
         meters,

@@ -10,10 +10,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use super::{column, row, split_line, WAVEFORM_ROWS};
 use crate::tui::{
     build_waveform_cache_mono, char_to_byte_index, display_dir, draw_waveform, format_channels,
-    format_duration, format_sample_rate, render_rec_meter, text_width, theme, truncate_end,
-    truncate_start, App, DiscardPrompt, RecField, RecordingSession, BRAILLE_PIXELS_PER_CELL_X,
-    BRAILLE_PIXELS_PER_CELL_Y, RECENT_WAVEFORM_VIEW_SECONDS, WAVEFORM_BAR_GAP_DOTS,
-    WAVEFORM_BAR_WIDTH_DOTS,
+    format_duration, format_sample_rate, meter_rows, render_level_meter, text_width, theme,
+    truncate_end, truncate_start, App, DiscardPrompt, RecField, RecordingSession,
+    BRAILLE_PIXELS_PER_CELL_X, BRAILLE_PIXELS_PER_CELL_Y, RECENT_WAVEFORM_VIEW_SECONDS,
+    WAVEFORM_BAR_GAP_DOTS, WAVEFORM_BAR_WIDTH_DOTS,
 };
 
 const REC_WIDTH: u16 = 72;
@@ -240,7 +240,8 @@ fn render_recording(
     session: &RecordingSession,
     show_monitor: bool,
 ) {
-    let col = column(area, REC_WIDTH, RECORDING_HEIGHT);
+    let meter_height = meter_rows(session.channels);
+    let col = column(area, REC_WIDTH, RECORDING_HEIGHT + meter_height - 1);
     let width = col.width as usize;
     let [title, meta, _, monitor, _, scale, _, meter] = Layout::vertical([
         Constraint::Length(1),
@@ -250,7 +251,7 @@ fn render_recording(
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(meter_height),
     ])
     .areas(col);
 
@@ -337,7 +338,11 @@ fn render_recording(
         Line::from(Span::styled("now", theme::faint())),
     );
 
-    render_rec_meter(meter, frame.buffer_mut(), &session.meter, Instant::now());
+    render_level_meter(
+        meter,
+        frame.buffer_mut(),
+        &session.meter.levels(Instant::now()),
+    );
 }
 
 const PROMPT_WIDTH: u16 = 40;

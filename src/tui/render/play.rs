@@ -8,11 +8,12 @@ use ratatui::{
 
 use super::{body_area, column, row, split_line, WAVEFORM_ROWS};
 use crate::tui::{
-    build_dynamic_meter_levels, display_dir, draw_waveform, format_channels, format_duration,
-    format_modified, format_sample_rate, format_size, render_preview_meter, resample_levels,
-    text_width, theme, truncate_end, truncate_start, App, AudioPreview, BrowserEntry,
-    BrowserEntryKind, PlayFocus, PlayView, PlaybackSnapshot, BRAILLE_PIXELS_PER_CELL_X,
-    BRAILLE_PIXELS_PER_CELL_Y, WAVEFORM_BAR_GAP_DOTS, WAVEFORM_BAR_WIDTH_DOTS,
+    display_dir, draw_waveform, format_channels, format_duration, format_modified,
+    format_sample_rate, format_size, meter_rows, playback_levels, render_level_meter,
+    resample_levels, text_width, theme, truncate_end, truncate_start, App, AudioPreview,
+    BrowserEntry, BrowserEntryKind, PlayFocus, PlayView, PlaybackSnapshot,
+    BRAILLE_PIXELS_PER_CELL_X, BRAILLE_PIXELS_PER_CELL_Y, WAVEFORM_BAR_GAP_DOTS,
+    WAVEFORM_BAR_WIDTH_DOTS,
 };
 
 const BROWSER_WIDTH: u16 = 88;
@@ -277,7 +278,12 @@ fn render_preview(
     is_paused: bool,
     playback: Option<PlaybackSnapshot>,
 ) {
-    let col = column(area, PREVIEW_WIDTH, PREVIEW_HEIGHT);
+    let meter_levels = playback
+        .as_ref()
+        .map(playback_levels)
+        .unwrap_or_else(|| preview.meters.clone());
+    let meter_height = meter_rows(meter_levels.len());
+    let col = column(area, PREVIEW_WIDTH, PREVIEW_HEIGHT + meter_height - 1);
     let width = col.width as usize;
 
     let position = playback
@@ -298,7 +304,7 @@ fn render_preview(
         Constraint::Length(3),
         Constraint::Length(WAVEFORM_ROWS),
         Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(meter_height),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
@@ -365,11 +371,7 @@ fn render_preview(
         .paint(move |ctx| draw_waveform(ctx, &levels, playhead, dot_width, dot_height));
     frame.render_widget(waveform, wave);
 
-    let meter_levels = playback
-        .as_ref()
-        .map(build_dynamic_meter_levels)
-        .unwrap_or_else(|| preview.meters.clone());
-    render_preview_meter(meters, frame.buffer_mut(), &meter_levels);
+    render_level_meter(meters, frame.buffer_mut(), &meter_levels);
 
     frame.render_widget(
         Paragraph::new(Span::styled(

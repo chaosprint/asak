@@ -51,7 +51,7 @@ To browse instead, open a terminal in the folder containing the audio file you w
 
 Press `↓` to move into the results. Use the arrow keys to highlight your file, then press `Enter` to play it.
 
-During playback, the playhead moves across the waveform for the whole file. The channel meters below it show the current levels. Press `Space` to pause or resume. Press `Esc` to stop playback and return to the file list.
+During playback, the playhead moves across the waveform for the whole file. The level meter below it shows the file's own channels, the same way as when recording (see below). A file with more channels than your output device is mixed down so every channel is heard: left channels to the left, right channels to the right, and the rest, the LFE included, to both. Press `Space` to pause or resume. Press `Esc` to stop playback and return to the file list.
 
 From the list, press `/` to edit the search. Press `Backspace` in the list to go up a folder with the previous filter restored. Press `Esc` in the list to return home. At home, press `q` to quit.
 
@@ -67,7 +67,7 @@ Below the name are the options for the take. Press the down arrow to move throug
 
 The **size** line shows about how much disk space one minute takes with these settings. Press `Enter` from any row to start.
 
-The monitor shows the last five seconds of recorded audio. Below it, the level meter shows the input peak: a mono input fills from left to right, and a stereo input grows outwards from the middle. When a channel reaches full scale its bar turns red and the **clip** light stays on for two seconds. Press `Space` to pause, then press it again to resume. Paused time is left out of the take.
+The monitor shows the last five seconds of recorded audio. Below it, the level meter shows the peak of every input channel: mono fills from left to right, stereo grows outwards from the middle, and three to eight channels get a numbered row each. Past eight, two channels share a row, one in the upper half and one in the lower. When a channel reaches full scale its bar turns red and its **clip** light stays on for two seconds. Press `Space` to pause, then press it again to resume. Paused time is left out of the take.
 
 Press `Enter` to save. By default, the 32-bit floating-point WAV goes into the directory where you launched `asak`. After saving, the app returns home. Open **play** to find the take in its folder.
 

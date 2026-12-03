@@ -14,10 +14,11 @@ use std::{
 use crate::tui::{
     audio::{
         input_caps, load_audio_preview, load_browser_entries, start_playback,
-        start_recording_session, OwnedStream,
+        start_recording_session, ChannelPan, OwnedStream,
     },
     char_to_byte_index, default_recording_cursor, default_recording_name, downmix_interleaved,
-    DeviceSettings, InputCaps, RecMeter, RecordOptions, WavDepth, RECENT_WAVEFORM_VIEW_SECONDS,
+    ChannelLevel, DeviceSettings, InputCaps, RecMeter, RecordOptions, WavDepth,
+    RECENT_WAVEFORM_VIEW_SECONDS,
 };
 
 /// The rows of the record screen, top to bottom; ↑↓ moves between them.
@@ -114,12 +115,6 @@ pub(crate) struct BrowserEntry {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct MeterLevel {
-    pub(crate) label: String,
-    pub(crate) peak: f32,
-}
-
-#[derive(Debug, Clone)]
 pub(crate) struct AudioPreview {
     pub(crate) name: String,
     pub(crate) path: PathBuf,
@@ -127,9 +122,12 @@ pub(crate) struct AudioPreview {
     pub(crate) duration: f32,
     pub(crate) sample_rate: f64,
     pub(crate) channels: usize,
+    /// Where each channel goes when mixed down to stereo.
+    pub(crate) channel_pans: Vec<ChannelPan>,
     pub(crate) samples: Vec<Vec<f32>>,
     pub(crate) waveform: Vec<f32>,
-    pub(crate) meters: Vec<MeterLevel>,
+    /// Whole-file peak per channel, for the meter before playback starts.
+    pub(crate) meters: Vec<ChannelLevel>,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +158,8 @@ pub(crate) struct PlaybackSession {
     pub(crate) _stream: OwnedStream,
     pub(crate) is_paused: Arc<AtomicBool>,
     pub(crate) pointer: Arc<AtomicUsize>,
+    /// The file's own channels, resampled to the output rate; mixed onto
+    /// the device's channels as they play.
     pub(crate) samples: Arc<Vec<Vec<f32>>>,
     pub(crate) frame_len: usize,
     pub(crate) sample_rate: f64,
@@ -608,11 +608,9 @@ impl App {
         };
 
         let chunks = session.rx.try_iter().collect::<Vec<_>>();
-        session.meter.update(
-            chunks.iter().map(Vec::as_slice),
-            session.channels,
-            std::time::Instant::now(),
-        );
+        session
+            .meter
+            .update(chunks.iter().map(Vec::as_slice), std::time::Instant::now());
         for chunk in chunks {
             let mono = downmix_interleaved(&chunk, session.channels);
             if mono.is_empty() {
