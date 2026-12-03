@@ -123,14 +123,27 @@ fn hints(app: &App) -> Vec<Hint> {
                 (PlayView::Preview(_), _) => vec![
                     (
                         "space",
-                        if app.is_playback_paused() {
+                        if app.is_playback_finished() {
+                            "replay"
+                        } else if app.is_playback_paused() {
                             "resume"
                         } else {
                             "pause"
                         },
                     ),
-                    ("esc", "back to files"),
-                    ("q", "quit"),
+                    ("←→", "scrub"),
+                    ("↑↓", "±1s"),
+                    ("⇧↑↓", "3s"),
+                    ("⌥↑↓", "10s"),
+                    (
+                        "l",
+                        if app.is_playback_looping() {
+                            "loop off"
+                        } else {
+                            "loop"
+                        },
+                    ),
+                    ("esc", "back"),
                 ],
                 (PlayView::PreviewError { .. }, _) => vec![("esc", "back to files")],
             },

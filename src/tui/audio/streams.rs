@@ -9,13 +9,13 @@ use std::{
     io::BufWriter,
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Weak,
     },
 };
 
 use crate::tui::{
-    default_recording_name, AudioPreview, PlaybackSession, RecMeter, RecordOptions,
+    default_recording_name, AudioPreview, PlaybackControl, PlaybackSession, RecMeter, RecordOptions,
     RecordingMessage, RecordingSession, WavDepth,
 };
 
@@ -72,8 +72,7 @@ pub(crate) fn start_playback(
         .map(|channel| channel.len())
         .context("Decoded audio had no samples")?;
     let samples = Arc::new(resampled_data);
-    let pointer = Arc::new(AtomicUsize::new(0));
-    let is_paused = Arc::new(AtomicBool::new(false));
+    let control = Arc::new(PlaybackControl::default());
 
     let err_fn = |err| eprintln!("audio stream error: {err}");
 
@@ -83,8 +82,7 @@ pub(crate) fn start_playback(
             &config.into(),
             Arc::downgrade(&samples),
             mix.clone(),
-            pointer.clone(),
-            is_paused.clone(),
+            control.clone(),
             err_fn,
         )?,
         cpal::SampleFormat::I16 => build_stream::<i16>(
@@ -92,8 +90,7 @@ pub(crate) fn start_playback(
             &config.into(),
             Arc::downgrade(&samples),
             mix.clone(),
-            pointer.clone(),
-            is_paused.clone(),
+            control.clone(),
             err_fn,
         )?,
         cpal::SampleFormat::U16 => build_stream::<u16>(
@@ -101,8 +98,7 @@ pub(crate) fn start_playback(
             &config.into(),
             Arc::downgrade(&samples),
             mix.clone(),
-            pointer.clone(),
-            is_paused.clone(),
+            control.clone(),
             err_fn,
         )?,
         cpal::SampleFormat::I32 => build_stream::<i32>(
@@ -110,8 +106,7 @@ pub(crate) fn start_playback(
             &config.into(),
             Arc::downgrade(&samples),
             mix.clone(),
-            pointer.clone(),
-            is_paused.clone(),
+            control.clone(),
             err_fn,
         )?,
         cpal::SampleFormat::U32 => build_stream::<u32>(
@@ -119,8 +114,7 @@ pub(crate) fn start_playback(
             &config.into(),
             Arc::downgrade(&samples),
             mix.clone(),
-            pointer.clone(),
-            is_paused.clone(),
+            control.clone(),
             err_fn,
         )?,
         _ => anyhow::bail!("Unsupported output sample format"),
@@ -130,8 +124,7 @@ pub(crate) fn start_playback(
 
     Ok(PlaybackSession {
         _stream: OwnedStream(stream),
-        is_paused,
-        pointer,
+        control,
         samples,
         frame_len,
         sample_rate: output_sample_rate,
@@ -306,8 +299,7 @@ fn build_stream<T>(
     samples: Weak<Vec<Vec<f32>>>,
     // Gains from each file channel to each output channel.
     mix: Vec<Vec<f32>>,
-    pointer: Arc<AtomicUsize>,
-    is_paused: Arc<AtomicBool>,
+    control: Arc<PlaybackControl>,
     err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream>
 where
@@ -317,19 +309,22 @@ where
     Ok(device.build_output_stream(
         config,
         move |output: &mut [T], _: &cpal::OutputCallbackInfo| {
-            // Silence once the session is gone or while paused.
+            // Silence once the session is gone, while paused, or at the end.
             let samples = samples.upgrade();
             let playing = samples
                 .as_ref()
-                .filter(|_| !is_paused.load(Ordering::Relaxed));
-            let mut frame_index = pointer.load(Ordering::Relaxed);
+                .filter(|_| !control.is_paused.load(Ordering::Relaxed));
+            let looping = control.looping.load(Ordering::Relaxed);
+            let start = control.pointer.load(Ordering::Relaxed);
+            let mut frame_index = start;
             let frame_len = playing
                 .and_then(|samples| samples.first())
                 .map_or(0, Vec::len);
 
             for frame in output.chunks_mut(channel_count) {
+                let sounding = playing.filter(|_| frame_index < frame_len);
                 for (channel_index, sample) in frame.iter_mut().enumerate() {
-                    let value = match (playing, mix.get(channel_index)) {
+                    let value = match (sounding, mix.get(channel_index)) {
                         (Some(samples), Some(gains)) => gains
                             .iter()
                             .zip(samples.iter())
@@ -343,16 +338,21 @@ where
                     *sample = T::from_sample(value);
                 }
 
-                if playing.is_some() {
-                    frame_index = if frame_index + 1 < frame_len {
-                        frame_index + 1
-                    } else {
-                        0
-                    };
+                if sounding.is_some() {
+                    frame_index += 1;
+                    if frame_index >= frame_len && looping {
+                        frame_index = 0;
+                    }
                 }
             }
 
-            pointer.store(frame_index, Ordering::Relaxed);
+            // Unless the UI moved the playhead meanwhile (a seek wins).
+            let _ = control.pointer.compare_exchange(
+                start,
+                frame_index,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
         },
         err_fn,
         None,
@@ -459,6 +459,43 @@ mod tests {
         }
     }
 
+    /// Without looping, playback stops at the end and stays there; with it,
+    /// it carries on from the top.
+    #[test]
+    fn stops_at_the_end_unless_looping() {
+        let mut preview = silent_preview();
+        let frames = 4_800;
+        preview.samples = vec![vec![0.0; frames]];
+        preview.duration = 0.1;
+        let settings = crate::tui::DeviceSettings::new();
+        let session = match start_playback(&preview, settings.selected_output_name()) {
+            Ok(session) => session,
+            Err(err) if std::env::var_os("ASAK_REQUIRE_TEST_AUDIO").is_none() => {
+                eprintln!("no output device; skipping: {err}");
+                return;
+            }
+            Err(err) => panic!("failed to open the test output: {err}"),
+        };
+        let control = session.control.clone();
+        let len = session.frame_len;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while control.pointer.load(Ordering::Relaxed) < len {
+            assert!(std::time::Instant::now() < deadline, "never reached the end");
+            sleep(Duration::from_millis(20));
+        }
+        sleep(Duration::from_millis(200));
+        assert_eq!(control.pointer.load(Ordering::Relaxed), len, "ran past the end");
+
+        control.looping.store(true, Ordering::Relaxed);
+        control.pointer.store(0, Ordering::Relaxed);
+        sleep(Duration::from_millis(500));
+        assert!(
+            control.pointer.load(Ordering::Relaxed) < len,
+            "looping should keep the playhead inside the file"
+        );
+    }
+
     /// Dropping a playback session must stop the output stream and free the
     /// decoded audio. Guards against the cpal 0.15 macOS leak, where a stream
     /// kept itself alive through its own disconnect listener.
@@ -475,7 +512,8 @@ mod tests {
             }
             Err(err) => panic!("failed to open the test output: {err}"),
         };
-        let pointer = session.pointer.clone();
+        let control = session.control.clone();
+        let pointer = &control.pointer;
         let samples = Arc::downgrade(&session.samples);
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

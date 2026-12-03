@@ -33,7 +33,9 @@ pub(crate) fn run_app(
         let Event::Key(key) = event::read()? else {
             continue;
         };
-        if key.kind != KeyEventKind::Press {
+        // Repeats (only reported by some terminals) count as presses, so a
+        // held arrow keeps scrubbing.
+        if key.kind == KeyEventKind::Release {
             continue;
         }
 
@@ -96,6 +98,18 @@ pub(crate) fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) 
         key if in_play_browser => app.handle_play_browser_key(key, modifiers),
         KeyCode::Char(' ') if in_play_preview => app.toggle_pause(),
         KeyCode::Backspace if in_play_preview => app.leave_preview(),
+        KeyCode::Char('l') if in_play_preview => app.toggle_loop(),
+        KeyCode::Left if in_play_preview => app.scrub(false),
+        KeyCode::Right if in_play_preview => app.scrub(true),
+        KeyCode::Up | KeyCode::Down if in_play_preview => {
+            let seconds = jump_seconds(modifiers);
+            // Like a list: up is back towards the start, down is onwards.
+            app.seek_by(if code == KeyCode::Down {
+                seconds
+            } else {
+                -seconds
+            });
+        }
         KeyCode::Enter if in_play_preview => app.activate_selected_entry(),
 
         // Other screens.
@@ -105,6 +119,17 @@ pub(crate) fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) 
         _ => {}
     }
     Flow::Continue
+}
+
+/// ↑↓ jump 1 s, with Shift 3 s, with Option (Alt) 10 s.
+fn jump_seconds(modifiers: KeyModifiers) -> f64 {
+    if modifiers.contains(KeyModifiers::ALT) {
+        10.0
+    } else if modifiers.contains(KeyModifiers::SHIFT) {
+        3.0
+    } else {
+        1.0
+    }
 }
 
 #[cfg(test)]

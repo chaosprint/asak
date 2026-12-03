@@ -49,7 +49,7 @@ pub(super) fn render_play(area: Rect, frame: &mut ratatui::Frame<'_>, app: &App)
             area,
             frame,
             preview,
-            app.is_playback_paused(),
+            playback_status(app),
             app.playback_snapshot(),
         ),
         PlayView::PreviewError { path, message } => {
@@ -271,11 +271,27 @@ fn highlight_match(
     }
 }
 
+/// "⟲ loop  ▶ playing": the loop mark only while looping is on.
+fn playback_status(app: &App) -> Line<'static> {
+    let mut spans = Vec::new();
+    if app.is_playback_looping() {
+        spans.push(Span::styled("⟲ loop   ", theme::accent()));
+    }
+    spans.push(if app.is_playback_finished() {
+        Span::styled("■ ended", theme::dim())
+    } else if app.is_playback_paused() {
+        Span::styled("❚❚ paused", theme::dim())
+    } else {
+        Span::styled("▶ playing", theme::accent())
+    });
+    Line::from(spans)
+}
+
 fn render_preview(
     area: Rect,
     frame: &mut ratatui::Frame<'_>,
     preview: &AudioPreview,
-    is_paused: bool,
+    status: Line<'static>,
     playback: Option<PlaybackSnapshot>,
 ) {
     let meter_levels = playback
@@ -310,19 +326,14 @@ fn render_preview(
     ])
     .areas(col);
 
-    let status = if is_paused {
-        Span::styled("❚❚ paused", theme::dim())
-    } else {
-        Span::styled("▶ playing", theme::accent())
-    };
     split_line(
         frame,
         title,
         Line::from(Span::styled(
-            truncate_end(&preview.name, width.saturating_sub(14)),
+            truncate_end(&preview.name, width.saturating_sub(status.width() + 4)),
             theme::strong().add_modifier(Modifier::BOLD),
         )),
-        Line::from(status),
+        status,
     );
 
     let details = format!(

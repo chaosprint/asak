@@ -9,6 +9,7 @@ use std::{
         Arc,
     },
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 use crate::tui::{
@@ -154,10 +155,36 @@ pub(crate) struct PlayFilterFrame {
     pub(crate) selected: Option<PathBuf>,
 }
 
+/// Shared by the UI and the audio callback.
+#[derive(Debug, Default)]
+pub(crate) struct PlaybackControl {
+    /// The next frame to play; the file's length once playback has ended.
+    pub(crate) pointer: AtomicUsize,
+    pub(crate) is_paused: AtomicBool,
+    /// Start again from the top at the end, instead of stopping.
+    pub(crate) looping: AtomicBool,
+}
+
+/// Left/right held down: each repeat moves further, like a tape spooling up.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Scrub {
+    forward: bool,
+    last: Instant,
+    repeats: u32,
+}
+
+/// Seconds moved by the first left/right press, the most per repeat, and
+/// the growth per repeat while the key is held.
+const SCRUB_FIRST_STEP: f64 = 0.2;
+const SCRUB_MAX_STEP: f64 = 1.5;
+const SCRUB_GROWTH: f64 = 1.07;
+/// A press within this long of the last one in the same direction counts
+/// as the key being held (covers the pause before key repeat starts).
+const SCRUB_HOLD_GAP: Duration = Duration::from_millis(600);
+
 pub(crate) struct PlaybackSession {
     pub(crate) _stream: OwnedStream,
-    pub(crate) is_paused: Arc<AtomicBool>,
-    pub(crate) pointer: Arc<AtomicUsize>,
+    pub(crate) control: Arc<PlaybackControl>,
     /// The file's own channels, resampled to the output rate; mixed onto
     /// the device's channels as they play.
     pub(crate) samples: Arc<Vec<Vec<f32>>>,
@@ -236,6 +263,7 @@ pub(crate) struct App {
     pub(crate) play_page_size: usize,
     pub(crate) play_view: PlayView,
     pub(crate) playback_session: Option<PlaybackSession>,
+    pub(crate) scrub: Option<Scrub>,
     pub(crate) rec_file_name: String,
     pub(crate) rec_cursor_position: usize,
     pub(crate) rec_focus: RecField,
@@ -271,6 +299,7 @@ impl App {
             play_page_size: 10,
             play_view: PlayView::Browser,
             playback_session: None,
+            scrub: None,
             rec_file_name,
             rec_cursor_position,
             rec_focus: RecField::Name,
@@ -577,25 +606,85 @@ impl App {
         self.playback_session = None;
     }
 
+    /// Space: pause or resume; at the end, play again from the top.
     pub(crate) fn toggle_pause(&mut self) {
+        if self.is_playback_finished() {
+            if let Some(session) = &self.playback_session {
+                session.control.pointer.store(0, Ordering::Relaxed);
+                session.control.is_paused.store(false, Ordering::Relaxed);
+            }
+            return;
+        }
         if let Some(session) = &self.playback_session {
-            let paused = session.is_paused.load(Ordering::Relaxed);
-            session.is_paused.store(!paused, Ordering::Relaxed);
+            let paused = session.control.is_paused.load(Ordering::Relaxed);
+            session.control.is_paused.store(!paused, Ordering::Relaxed);
         }
     }
 
     pub(crate) fn is_playback_paused(&self) -> bool {
         self.playback_session
             .as_ref()
-            .map(|session| session.is_paused.load(Ordering::Relaxed))
+            .map(|session| session.control.is_paused.load(Ordering::Relaxed))
             .unwrap_or(false)
+    }
+
+    /// Played to the end with looping off.
+    pub(crate) fn is_playback_finished(&self) -> bool {
+        self.playback_session.as_ref().is_some_and(|session| {
+            session.control.pointer.load(Ordering::Relaxed) >= session.frame_len
+        })
+    }
+
+    pub(crate) fn is_playback_looping(&self) -> bool {
+        self.playback_session
+            .as_ref()
+            .is_some_and(|session| session.control.looping.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn toggle_loop(&mut self) {
+        if let Some(session) = &self.playback_session {
+            session.control.looping.fetch_xor(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Moves the playhead by `seconds`, stopping at either end (wrapping
+    /// round instead while looping). Playback carries on from there.
+    pub(crate) fn seek_by(&mut self, seconds: f64) {
+        let Some(session) = &self.playback_session else {
+            return;
+        };
+        let target = seek_target(
+            session.control.pointer.load(Ordering::Relaxed),
+            (seconds * session.sample_rate).round() as i64,
+            session.frame_len,
+            session.control.looping.load(Ordering::Relaxed),
+        );
+        session.control.pointer.store(target, Ordering::Relaxed);
+    }
+
+    /// Left/right: a short step for a tap, growing while the key is held.
+    pub(crate) fn scrub(&mut self, forward: bool) {
+        let now = Instant::now();
+        let repeats = match self.scrub {
+            Some(scrub) if scrub.forward == forward && now - scrub.last < SCRUB_HOLD_GAP => {
+                scrub.repeats + 1
+            }
+            _ => 0,
+        };
+        self.scrub = Some(Scrub {
+            forward,
+            last: now,
+            repeats,
+        });
+        let step = (SCRUB_FIRST_STEP * SCRUB_GROWTH.powi(repeats as i32)).min(SCRUB_MAX_STEP);
+        self.seek_by(if forward { step } else { -step });
     }
 
     pub(crate) fn playback_snapshot(&self) -> Option<PlaybackSnapshot> {
         self.playback_session
             .as_ref()
             .map(|session| PlaybackSnapshot {
-                pointer: session.pointer.load(Ordering::Relaxed),
+                pointer: session.control.pointer.load(Ordering::Relaxed),
                 frame_len: session.frame_len,
                 sample_rate: session.sample_rate,
                 samples: session.samples.clone(),
@@ -912,6 +1001,22 @@ impl App {
     }
 }
 
+/// Where a seek of `delta` frames from `current` lands in a file `len`
+/// frames long: held at the ends, or wrapped round while looping. `len`
+/// itself means "ended".
+fn seek_target(current: usize, delta: i64, len: usize, looping: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let len = len as i64;
+    let target = current.min(len as usize) as i64 + delta;
+    (if looping {
+        target.rem_euclid(len)
+    } else {
+        target.clamp(0, len)
+    }) as usize
+}
+
 #[derive(Clone)]
 pub(crate) struct PlaybackSnapshot {
     pub(crate) pointer: usize,
@@ -991,6 +1096,17 @@ mod tests {
         assert!(preview.duration > 0.0);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seeking_stops_at_the_ends_or_wraps_while_looping() {
+        assert_eq!(seek_target(100, 50, 1000, false), 150);
+        assert_eq!(seek_target(100, -500, 1000, false), 0);
+        assert_eq!(seek_target(900, 500, 1000, false), 1000);
+        assert_eq!(seek_target(900, 500, 1000, true), 400);
+        assert_eq!(seek_target(100, -500, 1000, true), 600);
+        // From the end, back a second lands inside the file again.
+        assert_eq!(seek_target(1000, -10, 1000, false), 990);
     }
 
     #[test]

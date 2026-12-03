@@ -51,7 +51,14 @@ To browse instead, open a terminal in the folder containing the audio file you w
 
 Press `↓` to move into the results. Use the arrow keys to highlight your file, then press `Enter` to play it.
 
-During playback, the playhead moves across the waveform for the whole file. The level meter below it shows the file's own channels, the same way as when recording (see below). A file with more channels than your output device is mixed down so every channel is heard: left channels to the left, right channels to the right, and the rest, the LFE included, to both. Press `Space` to pause or resume. Press `Esc` to stop playback and return to the file list.
+During playback, the playhead moves across the waveform for the whole file. The level meter below it shows the file's own channels, the same way as when recording (see below). A file with more channels than your output device is mixed down so every channel is heard: left channels to the left, right channels to the right, and the rest, the LFE included, to both. Press `Space` to pause or resume. Playback stops at the end of the file. Press `Space` there to play it again, or press `l` to turn looping on or off.
+
+To move around in the file:
+
+- Hold `←` or `→` to scrub backwards or forwards. A tap moves a fifth of a second, and holding the key goes faster the longer you hold it, like spooling tape.
+- `↑` jumps 1 second back and `↓` jumps 1 second forward. Hold `Shift` to jump 3 seconds, or `Option` (`Alt`) to jump 10 seconds.
+
+Press `Esc` to stop playback and return to the file list.
 
 From the list, press `/` to edit the search. Press `Backspace` in the list to go up a folder with the previous filter restored. Press `Esc` in the list to return home. At home, press `q` to quit.
 
