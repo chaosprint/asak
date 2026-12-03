@@ -15,8 +15,8 @@ use std::{
 };
 
 use crate::tui::{
-    default_recording_name, AudioPreview, PlaybackControl, PlaybackSession, RecMeter, RecordOptions,
-    RecordingMessage, RecordingSession, WavDepth,
+    default_recording_name, AudioPreview, PlaybackControl, PlaybackSession, RecMeter,
+    RecordOptions, RecordingMessage, RecordingSession, WavDepth,
 };
 
 use super::devices::{device_name, input_config_at, resolve_input_device, resolve_output_device};
@@ -481,11 +481,18 @@ mod tests {
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while control.pointer.load(Ordering::Relaxed) < len {
-            assert!(std::time::Instant::now() < deadline, "never reached the end");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never reached the end"
+            );
             sleep(Duration::from_millis(20));
         }
         sleep(Duration::from_millis(200));
-        assert_eq!(control.pointer.load(Ordering::Relaxed), len, "ran past the end");
+        assert_eq!(
+            control.pointer.load(Ordering::Relaxed),
+            len,
+            "ran past the end"
+        );
 
         control.looping.store(true, Ordering::Relaxed);
         control.pointer.store(0, Ordering::Relaxed);
