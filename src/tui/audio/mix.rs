@@ -4,7 +4,7 @@
 //! own output and mono plays on both left and right. With fewer outputs,
 //! the file is mixed down to stereo (or mono) so no channel goes unheard.
 
-use symphonia::core::audio::Channels;
+use symphonia::core::audio::{ChannelLabel, Channels, Position};
 
 /// Where a channel sits in a stereo downmix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,50 +14,58 @@ pub(crate) enum ChannelPan {
     Centre,
 }
 
-const LEFT: Channels = Channels::FRONT_LEFT
-    .union(Channels::REAR_LEFT)
-    .union(Channels::FRONT_LEFT_CENTRE)
-    .union(Channels::SIDE_LEFT)
-    .union(Channels::TOP_FRONT_LEFT)
-    .union(Channels::TOP_REAR_LEFT)
-    .union(Channels::REAR_LEFT_CENTRE)
-    .union(Channels::FRONT_LEFT_WIDE)
-    .union(Channels::FRONT_LEFT_HIGH);
+const LEFT: Position = Position::FRONT_LEFT
+    .union(Position::REAR_LEFT)
+    .union(Position::FRONT_LEFT_CENTER)
+    .union(Position::SIDE_LEFT)
+    .union(Position::TOP_FRONT_LEFT)
+    .union(Position::TOP_REAR_LEFT)
+    .union(Position::TOP_SIDE_LEFT)
+    .union(Position::BOTTOM_FRONT_LEFT)
+    .union(Position::FRONT_LEFT_WIDE);
 
-const RIGHT: Channels = Channels::FRONT_RIGHT
-    .union(Channels::REAR_RIGHT)
-    .union(Channels::FRONT_RIGHT_CENTRE)
-    .union(Channels::SIDE_RIGHT)
-    .union(Channels::TOP_FRONT_RIGHT)
-    .union(Channels::TOP_REAR_RIGHT)
-    .union(Channels::REAR_RIGHT_CENTRE)
-    .union(Channels::FRONT_RIGHT_WIDE)
-    .union(Channels::FRONT_RIGHT_HIGH);
+const RIGHT: Position = Position::FRONT_RIGHT
+    .union(Position::REAR_RIGHT)
+    .union(Position::FRONT_RIGHT_CENTER)
+    .union(Position::SIDE_RIGHT)
+    .union(Position::TOP_FRONT_RIGHT)
+    .union(Position::TOP_REAR_RIGHT)
+    .union(Position::TOP_SIDE_RIGHT)
+    .union(Position::BOTTOM_FRONT_RIGHT)
+    .union(Position::FRONT_RIGHT_WIDE);
+
+fn pan_of(position: Position) -> ChannelPan {
+    if LEFT.contains(position) {
+        ChannelPan::Left
+    } else if RIGHT.contains(position) {
+        ChannelPan::Right
+    } else {
+        ChannelPan::Centre
+    }
+}
 
 /// Pans for `count` channels laid out as `layout` (one position per
 /// channel, in order). Anything not on the left or right, the LFE
 /// included, goes to the centre: a multitrack take is often labelled as
 /// surround by its channel count, and dropping "LFE" would silence a mic.
-pub(crate) fn channel_pans(layout: Option<Channels>, count: usize) -> Vec<ChannelPan> {
-    let layout = layout
-        .filter(|layout| layout.count() == count)
-        .or_else(|| Channels::from_bits(((1u64 << count.min(32)) - 1) as u32));
-    let mut pans = layout
-        .map(|layout| {
-            layout
-                .iter()
-                .map(|position| {
-                    if LEFT.contains(position) {
-                        ChannelPan::Left
-                    } else if RIGHT.contains(position) {
-                        ChannelPan::Right
-                    } else {
-                        ChannelPan::Centre
-                    }
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+/// Unpositioned (discrete, ambisonic) channels get the usual WAV layout
+/// for their count.
+pub(crate) fn channel_pans(layout: Option<&Channels>, count: usize) -> Vec<ChannelPan> {
+    let mut pans: Vec<ChannelPan> = match layout.filter(|layout| layout.count() == count) {
+        Some(Channels::Custom(labels)) => labels
+            .iter()
+            .map(|label| match label {
+                ChannelLabel::Positioned(position) => pan_of(*position),
+                _ => ChannelPan::Centre,
+            })
+            .collect(),
+        Some(Channels::Positioned(positions)) => positions.iter().map(pan_of).collect(),
+        _ => u32::try_from(count)
+            .ok()
+            .and_then(Position::from_count)
+            .map(|positions| positions.iter().map(pan_of).collect())
+            .unwrap_or_default(),
+    };
     pans.resize(count, ChannelPan::Centre);
     pans
 }

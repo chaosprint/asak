@@ -1,13 +1,11 @@
 use anyhow::{Context, Result};
 use std::{fs::File, path::Path};
 use symphonia::core::{
-    audio::{AudioBufferRef, Signal},
-    codecs::{DecoderOptions, CODEC_TYPE_NULL},
+    codecs::audio::AudioDecoderOptions,
     errors::Error as SymphoniaError,
-    formats::FormatOptions,
+    formats::{probe::Hint, FormatOptions, TrackType},
     io::MediaSourceStream,
     meta::MetadataOptions,
-    probe::Hint,
 };
 use symphonia::default::get_probe;
 
@@ -30,44 +28,49 @@ pub(crate) fn load_audio_preview(path: &Path) -> Result<AudioPreview> {
         hint.with_extension(extension);
     }
 
-    let probe_result = get_probe()
-        .format(
+    let mut format = get_probe()
+        .probe(
             &hint,
             mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
+            FormatOptions::default(),
+            MetadataOptions::default(),
         )
         .with_context(|| format!("Failed to probe '{}'", path.display()))?;
-    let mut format = probe_result.format;
 
     let track = format
-        .tracks()
-        .iter()
-        .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+        .default_track(TrackType::Audio)
+        .context("No audio track found")?;
+    let params = track
+        .codec_params
+        .as_ref()
+        .and_then(|params| params.audio())
         .context("No audio track found")?;
 
     // The container's rate can be wrong (ALAC in M4A); the decoded packets
     // carry the real one, so it is replaced below once the first one arrives.
-    let mut sample_rate = track.codec_params.sample_rate;
-    let n_frames = track.codec_params.n_frames;
+    let mut sample_rate = params.sample_rate;
+    let n_frames = track.num_frames;
     let track_id = track.id;
 
     let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
+        .make_audio_decoder(params, &AudioDecoderOptions::default())
         .context("Failed to create decoder")?;
 
     // MP4/M4A tracks (AAC, ALAC) leave the channel count to the codec, so it
     // may only be known from the decoder or from the first decoded packet.
-    let mut layout = track
-        .codec_params
+    let mut layout = params
         .channels
-        .or(decoder.codec_params().channels);
-    let mut channels = layout.map(|channels| channels.count());
+        .clone()
+        .or_else(|| decoder.codec_params().channels.clone());
+    let mut channels = layout.as_ref().map(|channels| channels.count());
     let mut samples = vec![Vec::new(); channels.unwrap_or(0)];
+    // One packet's audio, one plane per channel, converted to f32.
+    let mut planes: Vec<Vec<f32>> = Vec::new();
 
     loop {
         let packet = match format.next_packet() {
-            Ok(packet) => packet,
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
             Err(SymphoniaError::IoError(ref err))
                 if err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
@@ -76,144 +79,26 @@ pub(crate) fn load_audio_preview(path: &Path) -> Result<AudioPreview> {
             Err(err) => return Err(err).context("Failed while reading audio packets"),
         };
 
-        if packet.track_id() != track_id {
+        if packet.track_id != track_id {
             continue;
         }
 
         let decoded = decoder
             .decode(&packet)
             .context("Failed to decode audio packet")?;
-        let spec = *decoded.spec();
-        sample_rate = Some(spec.rate);
-        layout.get_or_insert(spec.channels);
+        let spec = decoded.spec();
+        sample_rate = Some(spec.rate());
+        if layout.is_none() {
+            layout = Some(spec.channels().clone());
+        }
         let channels = *channels.get_or_insert_with(|| {
-            let count = spec.channels.count();
+            let count = spec.channels().count();
             samples = vec![Vec::new(); count];
             count
         });
-        match decoded {
-            AudioBufferRef::F32(buf) => {
-                for (ch, channel_samples) in samples
-                    .iter_mut()
-                    .enumerate()
-                    .take(buf.spec().channels.count().min(channels))
-                {
-                    channel_samples.extend_from_slice(buf.chan(ch));
-                }
-            }
-            AudioBufferRef::F64(buf) => {
-                for (ch, channel_samples) in samples
-                    .iter_mut()
-                    .enumerate()
-                    .take(buf.spec().channels.count().min(channels))
-                {
-                    channel_samples.extend(buf.chan(ch).iter().map(|&sample| sample as f32));
-                }
-            }
-            AudioBufferRef::S8(buf) => {
-                for (ch, channel_samples) in samples
-                    .iter_mut()
-                    .enumerate()
-                    .take(buf.spec().channels.count().min(channels))
-                {
-                    channel_samples.extend(
-                        buf.chan(ch)
-                            .iter()
-                            .map(|&sample| sample as f32 / i8::MAX as f32),
-                    );
-                }
-            }
-            AudioBufferRef::S16(buf) => {
-                for (ch, channel_samples) in samples
-                    .iter_mut()
-                    .enumerate()
-                    .take(buf.spec().channels.count().min(channels))
-                {
-                    channel_samples.extend(
-                        buf.chan(ch)
-                            .iter()
-                            .map(|&sample| sample as f32 / i16::MAX as f32),
-                    );
-                }
-            }
-            AudioBufferRef::S24(buf) => {
-                for (ch, channel_samples) in samples
-                    .iter_mut()
-                    .enumerate()
-                    .take(buf.spec().channels.count().min(channels))
-                {
-                    channel_samples.extend(
-                        buf.chan(ch)
-                            .iter()
-                            .map(|sample| sample.inner() as f32 / 8_388_607.0),
-                    );
-                }
-            }
-            AudioBufferRef::S32(buf) => {
-                for (ch, channel_samples) in samples
-                    .iter_mut()
-                    .enumerate()
-                    .take(buf.spec().channels.count().min(channels))
-                {
-                    channel_samples.extend(
-                        buf.chan(ch)
-                            .iter()
-                            .map(|&sample| sample as f32 / i32::MAX as f32),
-                    );
-                }
-            }
-            AudioBufferRef::U8(buf) => {
-                for (ch, channel_samples) in samples
-                    .iter_mut()
-                    .enumerate()
-                    .take(buf.spec().channels.count().min(channels))
-                {
-                    channel_samples.extend(
-                        buf.chan(ch)
-                            .iter()
-                            .map(|&sample| (sample as f32 / u8::MAX as f32) * 2.0 - 1.0),
-                    );
-                }
-            }
-            AudioBufferRef::U16(buf) => {
-                for (ch, channel_samples) in samples
-                    .iter_mut()
-                    .enumerate()
-                    .take(buf.spec().channels.count().min(channels))
-                {
-                    channel_samples.extend(
-                        buf.chan(ch)
-                            .iter()
-                            .map(|&sample| (sample as f32 / u16::MAX as f32) * 2.0 - 1.0),
-                    );
-                }
-            }
-            AudioBufferRef::U24(buf) => {
-                for (ch, channel_samples) in samples
-                    .iter_mut()
-                    .enumerate()
-                    .take(buf.spec().channels.count().min(channels))
-                {
-                    channel_samples.extend(
-                        buf.chan(ch)
-                            .iter()
-                            .map(|sample| (sample.inner() as f32 / 16_777_215.0) * 2.0 - 1.0),
-                    );
-                }
-            }
-            AudioBufferRef::U32(buf) => {
-                for (ch, channel_samples) in samples
-                    .iter_mut()
-                    .enumerate()
-                    .take(buf.spec().channels.count().min(channels))
-                {
-                    channel_samples.extend(
-                        buf.chan(ch)
-                            .iter()
-                            .map(|&sample| (sample as f32 / u32::MAX as f32) * 2.0 - 1.0),
-                    );
-                }
-            }
+        decoded.copy_to_vecs_planar(&mut planes);
+        for (channel_samples, plane) in samples.iter_mut().zip(&planes).take(channels) {
+            channel_samples.extend_from_slice(plane);
         }
     }
 
@@ -242,7 +127,7 @@ pub(crate) fn load_audio_preview(path: &Path) -> Result<AudioPreview> {
         duration,
         sample_rate,
         channels,
-        channel_pans: channel_pans(layout, channels),
+        channel_pans: channel_pans(layout.as_ref(), channels),
         samples,
         waveform,
         meters,

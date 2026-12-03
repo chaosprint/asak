@@ -13,23 +13,23 @@ repository = "https://github.com/chaosprint/asak.git"
 anyhow = "1.0.80"
 chrono = "0.4.35"
 clap = { version = "4.5.1", features = ["derive"] }
-cpal = { version = "0.17", features = ["jack"], optional = true }
+cpal = { version = "0.18", features = ["jack"], optional = true }
 crossbeam = "0.8.4"
 crossterm = "0.29.0"
 dasp_interpolate = { version = "0.11.0", features = ["linear"] }
 dasp_ring_buffer = "0.11.0"
 dasp_signal = "0.11.0"
 hound = "3.5.1"
-parking_lot = "0.12.1"
-ratatui = "0.29.0"
+parking_lot = "0.13.0"
+ratatui = "0.30.2"
 smallvec = "1.13.1"
-symphonia = { version = "0.5.4", features = ["all"] }
-unicode-width = "0.2"
+symphonia = { version = "0.6.1", features = ["all"] }
+unicode-width = "0.2.3"
 
 [build-dependencies]
 clap = { version = "4.5.4", features = ["derive"] }
 clap_complete = "4.5.2"
-clap_mangen = "0.2.20"
+clap_mangen = "0.3.4"
 
 [features]
 default = ["cpal"]

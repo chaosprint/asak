@@ -79,7 +79,7 @@ pub(crate) fn start_playback(
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => build_stream::<f32>(
             &device,
-            &config.into(),
+            config.into(),
             Arc::downgrade(&samples),
             mix.clone(),
             control.clone(),
@@ -87,7 +87,7 @@ pub(crate) fn start_playback(
         )?,
         cpal::SampleFormat::I16 => build_stream::<i16>(
             &device,
-            &config.into(),
+            config.into(),
             Arc::downgrade(&samples),
             mix.clone(),
             control.clone(),
@@ -95,7 +95,7 @@ pub(crate) fn start_playback(
         )?,
         cpal::SampleFormat::U16 => build_stream::<u16>(
             &device,
-            &config.into(),
+            config.into(),
             Arc::downgrade(&samples),
             mix.clone(),
             control.clone(),
@@ -103,7 +103,7 @@ pub(crate) fn start_playback(
         )?,
         cpal::SampleFormat::I32 => build_stream::<i32>(
             &device,
-            &config.into(),
+            config.into(),
             Arc::downgrade(&samples),
             mix.clone(),
             control.clone(),
@@ -111,7 +111,23 @@ pub(crate) fn start_playback(
         )?,
         cpal::SampleFormat::U32 => build_stream::<u32>(
             &device,
-            &config.into(),
+            config.into(),
+            Arc::downgrade(&samples),
+            mix.clone(),
+            control.clone(),
+            err_fn,
+        )?,
+        cpal::SampleFormat::I24 => build_stream::<cpal::I24>(
+            &device,
+            config.into(),
+            Arc::downgrade(&samples),
+            mix.clone(),
+            control.clone(),
+            err_fn,
+        )?,
+        cpal::SampleFormat::F64 => build_stream::<f64>(
+            &device,
+            config.into(),
             Arc::downgrade(&samples),
             mix.clone(),
             control.clone(),
@@ -171,7 +187,7 @@ pub(crate) fn start_recording_session(
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => build_input_stream::<f32, _>(
             &device,
-            &config.into(),
+            config.into(),
             ui_tx.clone(),
             writer_tx.clone(),
             is_paused.clone(),
@@ -180,7 +196,7 @@ pub(crate) fn start_recording_session(
         )?,
         cpal::SampleFormat::I8 => build_input_stream::<i8, _>(
             &device,
-            &config.into(),
+            config.into(),
             ui_tx.clone(),
             writer_tx.clone(),
             is_paused.clone(),
@@ -189,7 +205,7 @@ pub(crate) fn start_recording_session(
         )?,
         cpal::SampleFormat::I16 => build_input_stream::<i16, _>(
             &device,
-            &config.into(),
+            config.into(),
             ui_tx.clone(),
             writer_tx.clone(),
             is_paused.clone(),
@@ -198,7 +214,7 @@ pub(crate) fn start_recording_session(
         )?,
         cpal::SampleFormat::I32 => build_input_stream::<i32, _>(
             &device,
-            &config.into(),
+            config.into(),
             ui_tx.clone(),
             writer_tx.clone(),
             is_paused.clone(),
@@ -207,7 +223,7 @@ pub(crate) fn start_recording_session(
         )?,
         cpal::SampleFormat::U16 => build_input_stream::<u16, _>(
             &device,
-            &config.into(),
+            config.into(),
             ui_tx.clone(),
             writer_tx.clone(),
             is_paused.clone(),
@@ -216,11 +232,29 @@ pub(crate) fn start_recording_session(
         )?,
         cpal::SampleFormat::U32 => build_input_stream::<u32, _>(
             &device,
-            &config.into(),
+            config.into(),
             ui_tx,
             writer_tx.clone(),
             is_paused.clone(),
             |sample| (sample as f32 / u32::MAX as f32) * 2.0 - 1.0,
+            err_fn,
+        )?,
+        cpal::SampleFormat::I24 => build_input_stream::<cpal::I24, _>(
+            &device,
+            config.into(),
+            ui_tx.clone(),
+            writer_tx.clone(),
+            is_paused.clone(),
+            cpal::Sample::to_sample::<f32>,
+            err_fn,
+        )?,
+        cpal::SampleFormat::F64 => build_input_stream::<f64, _>(
+            &device,
+            config.into(),
+            ui_tx.clone(),
+            writer_tx.clone(),
+            is_paused.clone(),
+            |sample| sample as f32,
             err_fn,
         )?,
         _ => anyhow::bail!("Unsupported input sample format"),
@@ -293,14 +327,14 @@ impl WavFile {
 
 fn build_stream<T>(
     device: &cpal::Device,
-    config: &cpal::StreamConfig,
+    config: cpal::StreamConfig,
     // Weak: if a backend ever keeps the stream (and this callback) alive
     // after the session is dropped, the decoded audio is still freed.
     samples: Weak<Vec<Vec<f32>>>,
     // Gains from each file channel to each output channel.
     mix: Vec<Vec<f32>>,
     control: Arc<PlaybackControl>,
-    err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
+    err_fn: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream>
 where
     T: cpal::Sample + cpal::SizedSample + cpal::FromSample<f32>,
@@ -361,12 +395,12 @@ where
 
 fn build_input_stream<T, F>(
     device: &cpal::Device,
-    config: &cpal::StreamConfig,
+    config: cpal::StreamConfig,
     ui_tx: Sender<Vec<f32>>,
     writer_tx: Sender<RecordingMessage>,
     is_paused: Arc<AtomicBool>,
     convert: F,
-    err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
+    err_fn: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream>
 where
     T: cpal::SizedSample + Copy,
